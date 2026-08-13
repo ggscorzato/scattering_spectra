@@ -12,9 +12,9 @@ Dimension sizes:
 - r: number of convolutional layers in a scattering model
 
 Tensor shapes:
-- x: input time-series data, of shape  (B, N, T)
+- x: input time-series data, of shape  (B, N, T) ... (R, N, T)
 - Rx: output (DescribedTensor), 
-    - y: tensor of shape (B, K, T) with K the number of coefficients in the representation
+    - y: tensor of shape (B, K, T) ... (R, K, 1) with K the number of coefficients in the representation
     - descri: pandas DataFrame of shape K x nb_attributes used, description of the output tensor y
 """
 from pathlib import Path

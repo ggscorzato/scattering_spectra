@@ -1,0 +1,5 @@
+git clone https://github.com/ggscorzato/scattering_spectra.git
+sudo port install python311
+>create Python environment (3.11.15)
+source /Users/luigi/git-repos/scattering_spectra/.venv/bin/activate 
+follow tutorial.ipynb
