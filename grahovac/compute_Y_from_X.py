@@ -5,118 +5,49 @@ import scipy.signal as signal
 import matplotlib.pyplot as plt
 import scipy.fft as fft
 
+from classic_processes import  (gen_brownian, gen_gbm, gen_fbm, gen_cir, gen_cauchy, gen_gamma, gen_variance_gamma, gen_alpha_stable,
+                                grahovac_psi_brownian, grahovac_psi_fbm, grahovac_psi_cauchy, grahovac_psi_alpha_stable)
+from estimate_grids import estimate_fft_grids_all_times, estimate_fft_grids_timerange
+
 print(f"NumPy version: {pkg_resources.get_distribution('numpy').version}")
-# =====================================================================
-# MODULE 0: Estimate theta_grid bounds based on empirical data
-# =====================================================================
-def estimate_theta_grid(X, t_grid, c=1.0, max_theta_cap=5000.0):
-    """
-    Dynamically estimates optimal theta_grid bounds (theta_max, d_theta) 
-    based on empirical variance and characteristic function decay.
-    X: ndarray of shape (N_paths, K_times) containing sample trajectories.
-    t_grid: ndarray of length K_times with time points t_k.
-    c: Real shift parameter (default = 1.0).
-    max_theta_cap: Maximum allowed theta to prevent excessive grid size.
-    Returns:
-        theta_grid: ndarray of length N_theta with angular frequencies.
-        s_grid: ndarray of length K_times with log(t_k) values.
-    """
-
-    # 1. Estimate spatial spread using robust statistics on log-data at t_1
-    log_X = np.log(np.abs(X[:, 0]))  # Using first time step t_1
-
-    # Robust standard deviation via Interquartile Range (IQR)
-    q75, q25 = np.percentile(log_X, [75, 25])
-    iqr = q75 - q25
-    sigma_log_X = iqr / 1.349 if iqr > 0 else np.std(log_X)
-
-    # Compute delta_s on log-time grid
-    s_grid = np.log(t_grid)
-    delta_s = np.diff(s_grid)
-    max_delta_s = np.max(delta_s)
-
-    # 2. Compute bounded X_max (Robust scale + max percentile cap)
-    # Scaling by sqrt(max_delta_s) matches diffusive scaling and avoids over-estimating
-    scale_estimate = 6.0 * np.sqrt(max_delta_s) * sigma_log_X
-    percentile_cap = np.percentile(np.abs(log_X), 99.9)  # Ignores top 0.1% extreme outliers
-
-    # Hard maximum cap to strictly prevent memory/grid explosion (e.g., 20.0 in log-space)
-    X_cap = 20.0  
-
-    X_max = min(max(scale_estimate, percentile_cap, 1.0), X_cap)
-
-    # Set step size based on Nyquist condition
-    d_theta = np.pi / X_max
-    
-    # 2. Search for theta_max where M(c + i*theta) decays below target_eps
-    base_magnitude = np.mean(np.abs(X[:, 0])**c)
-
-    target_eps = 2/np.sqrt(N_paths)  # Target decay threshold
-    theta = d_theta
-    while theta < max_theta_cap:
-        # Sample characteristic function at current theta
-        terms = (np.abs(X[:, 0])**c) * np.exp(1j * theta * log_X)
-        M_val = np.abs(np.mean(terms)) / base_magnitude
-        print("M_val, theta: ", (M_val, theta))
-        
-        if M_val <= target_eps:
-            break
-        theta += d_theta
-        
-    theta_max = min(theta, max_theta_cap)
-    
-    # Ensure symmetric, evenly spaced grid with odd number of points (includes 0)
-    N_points = int(2 * np.ceil(theta_max / d_theta) + 1)
-    theta_grid = np.linspace(-theta_max, theta_max, N_points)
-    
-    print(f"[Grid Estimator] Estimated X_max: {X_max:.2f}")
-    print(f"[Grid Estimator] Step d_theta: {d_theta:.4f}")
-    print(f"[Grid Estimator] Theta bounds: [-{theta_max:.2f}, {theta_max:.2f}] ({N_points} points)")
-    
-    return theta_grid, s_grid
-
 # =====================================================================
 # MODULE 1: Complex Empirical Mellin Transform (CEMT)
 # =====================================================================
-def compute_cemt(X, t_grid, theta_grid, c=1.0):
+def compute_cemt(X, theta_grid, c=1.0):
     """
     Computes the Complex Empirical Mellin Transform at q = c + i*theta.
     
     Parameters:
         X (ndarray): Array of shape (N_paths, K_times) containing sample trajectories.
-        t_grid (ndarray): Array of length K_times with time points t_k.
-        theta_grid (ndarray): Array of length N_theta with angular frequencies.
+        theta_grid (K_times, ndarray): Array of length N_theta with angular frequencies.
         c (float): Real shift parameter (default = 1.0).
         
     Returns:
         M_hat (ndarray): Complex matrix of shape (N_theta, K_times) representing M(c + i*theta, t).
     """
+    X = np.asarray(X)
+    if X.ndim == 1:
+        X = X[:, None]
     N_paths, K_times = X.shape
-    N_theta = len(theta_grid)
-    M_hat = np.zeros((N_theta, K_times), dtype=complex)
+    theta_vec = np.asarray(theta_grid, dtype=float).ravel()  # Ensure theta_grid is 1D
     
     # Compute log-transformed paths for phase calculation: Y = log|X|
-    log_X = np.log(np.abs(X))
+    abs_X = np.abs(X)      # (N_paths, K_times)
+    nz = abs_X > 0.0
+    safe_log = np.log(np.where(nz, abs_X, 1.0))
     
-    for k in range(K_times):
-        X_k = np.abs(X[:, k])
-        log_X_k = log_X[:, k]
-        
-        # Base magnitude factor: |X|^c
-        base_mag = X_k**c
-        
-        for j, theta in enumerate(theta_grid):
-            # Term inside average: |X|^c * exp(i * theta * log|X|)
-            terms = base_mag * np.exp(1j * theta * log_X_k)
-            M_hat[j, k] = np.mean(terms)
+    # q has shape (N_theta, 1, 1); safe_log has shape (1, N_paths, K_times)
+    q = (c - 1.0) + 1j * theta_vec[:, None, None]
+    terms = np.where(nz[None, :, :], np.exp(q * safe_log[None, :, :]), 0.0 + 0.0j)
             
+    M_hat = np.mean(terms, axis=1)  # (N_theta, K_times)
     return M_hat
 
 
 # =====================================================================
 # MODULE 2: Extract Scaling Exponent psi(c + i*theta)
 # =====================================================================
-def extract_psi(M_hat, t_grid, theta_grid, c=1.0):
+def extract_psi(M_hat, t_grid, c=1.0):
     """
     Extracts psi(c + i*theta) via linear regression of log-magnitude and unwrapped phase 
     against log(t).
@@ -124,27 +55,26 @@ def extract_psi(M_hat, t_grid, theta_grid, c=1.0):
     Parameters:
         M_hat (ndarray): Matrix of shape (N_theta, K_times) from Module 1.
         t_grid (ndarray): Array of time points t_k.
-        theta_grid (ndarray): Array of angular frequencies.
         c (float): Real shift parameter.
         
     Returns:
         psi_hat (ndarray): Complex vector of length N_theta containing estimated psi(c + i*theta).
     """
-    N_theta = len(theta_grid)
+    N_theta, K_times = M_hat.shape
     psi_hat = np.zeros(N_theta, dtype=complex)
     log_t = np.log(t_grid)
+    d_log_t = np.diff(log_t)
     
     for j in range(N_theta):
         M_j = M_hat[j, :]
         
         # 1. Real part: Regression of log|M| vs log(t)
-        log_abs_M = np.log(np.abs(M_j))
+        log_abs_M = np.log(np.abs(M_j) + 1e-12)
         slope_real, _ = np.polyfit(log_t, log_abs_M, 1)
         
-        # 2. Imaginary part: Regression of unwrapped Arg(M) vs log(t)
-        unwrapped_phase = np.unwrap(np.angle(M_j))
-        slope_imag, _ = np.polyfit(log_t, unwrapped_phase, 1)
-        
+        # 2. Imaginary part: Incremental phase differences (robust against unwrapping jumps)
+        phase_diffs = np.unwrap(np.angle(M_j))
+        slope_imag, _ = np.polyfit(log_t, phase_diffs, 1)  # Optional: constrain to principal value
         psi_hat[j] = slope_real + 1j * slope_imag
         
     return psi_hat
@@ -335,47 +265,57 @@ if __name__ == "__main__":
     print("--- STARTING PIPELINE TEST ON SYNTHETIC DATA ---")
     
     # -----------------------------------------------------------------
-    # Step 0: Synthetic Data Generation (Geometric Brownian Motion)
-    # For X(t) = exp((mu - 0.5*sigma^2)*t + sigma*W(t)), 
-    # scaling exponent for c=1 is analytically known:
-    # psi(1 + i*theta) = (1 + i*theta)*mu + 0.5*(1 + i*theta)^2 * sigma^2
+    # Step 0: Synthetic Data Generation (refer to classic_processes.py)
     # -----------------------------------------------------------------
-    mu_true = 0.05
-    sigma_true = 0.2
-    
-    N_paths = 1000
-    t_grid = np.linspace(1.0, 20.0, num=77)
-    K_times = len(t_grid)
-    
-    # Generate X_i(t_k)
-    X_synthetic = np.zeros((N_paths, K_times))
-    for k, t in enumerate(t_grid):
-        W_t = np.random.normal(0, np.sqrt(t), size=N_paths)
-        X_synthetic[:, k] = np.exp((mu_true - 0.5 * sigma_true**2) * t + sigma_true * W_t)
+    print("Module 0: Synthetic Data Generation & Estimating optimal theta_grid bounds...")
+    t_grid = np.linspace(1.0, 5.0, 50)
+    print("t_grid shape:", t_grid.shape)
+    N_samples = 100000
+    use_last = 10
+    num_t = len(t_grid)
+    times_used = [i for i in range(num_t-use_last, num_t)]
 
-    # Grids setup
-    c_shift = 1.0
+    # chose process
+    S0 = 0.0 # must be 0 for self-similarity
+    mu = 0.0 # must be 0 for self-similarity
+    gamma = 1.0
+    sigma = 1.0
 
-    # -----------------------------------------------------------------
-    # Execution through Pipeline Modules
-    # -----------------------------------------------------------------
-    print("Module 0: Estimating optimal theta_grid bounds...")
-    theta_grid, s_grid = estimate_theta_grid(X_synthetic, t_grid, c=c_shift)
+    # select the synthetic process to generate
+    X_synthetic = gen_cauchy(t_grid, S0, gamma, N=N_samples)
+    #X_synthetic = gen_alpha_stable(t_grid, S0, alpha, sigma, N=N_samples)
+    #X_synthetic = gen_brownian(t_grid, S0, mu, sigma, N=N_samples)
+
+    # estimate grid
+    grid_struct = estimate_fft_grids_timerange(X_synthetic, times_used, N_fft=2048, is_heavy_tailed=False, 
+                                               snr_mult=30, theta_max=1.0)
+
+    theta_grid = grid_struct['theta_grid']
+    print("theta_grid shape:", theta_grid.shape)
+    s_grid = grid_struct['x_grid']
+    c_shift = 1.0  # Real shift parameter for Mellin transform
+
+    print("Module 0.5: Analytical psi(theta)")
+    # choose the correct characteristic exponent function based on the synthetic process
+    psi_true = grahovac_psi_cauchy(theta_grid, gamma)
+    #psi_true = grahovac_psi_alpha_stable(theta_grid, alpha, sigma)
+    #psi_true = grahovac_psi_brownian(theta_grid, sigma)
 
     print("Module 1: Computing Complex Empirical Mellin Transform...")
-    M_hat = compute_cemt(X_synthetic, t_grid, theta_grid, c=c_shift)
+    M_hat = compute_cemt(X_synthetic, theta_grid, c=c_shift)
     
     print("Module 2: Extracting scaling exponent psi(c + i*theta)...")
-    psi_hat = extract_psi(M_hat, t_grid, theta_grid, c=c_shift)
+    psi_hat = extract_psi(M_hat[:,times_used], t_grid[times_used], c=c_shift)
+    print("psi_hat shape:", psi_hat.shape)
     
     print("Module 3: Inverting Fourier transform to compute CDF...")
-    cdf, x_grid = compute_increment_cdf_fft(psi_hat, theta_grid, s_grid, c=c_shift)
+    #cdf, x_grid = compute_increment_cdf_fft(psi_hat, theta_grid, s_grid, c=c_shift)
     
     print("Module 4: Sampling Levy Process trajectories...")
-    s_grid, L_paths = sample_levy_process(cdf, x_grid, s_grid, N_paths)
+    #s_grid, L_paths = sample_levy_process(cdf, x_grid, s_grid, X_synthetic)
 
     print("Module 5: Computing Stationary Process Y(s)...")
-    Y = compute_L_multifractal_dilation(X_synthetic, t_grid, L_paths, s_grid)
+    #Y = compute_L_multifractal_dilation(X_synthetic, t_grid, L_paths, s_grid)
     
     print("--- PIPELINE EXECUTION COMPLETE ---")
 
@@ -395,10 +335,6 @@ if __name__ == "__main__":
     axes[0, 0].grid(True, linestyle="--", alpha=0.5)
 
     # 2. Estimated Exponent psi_hat vs Theoretical Benchmark
-    # Analytical psi for Geometric Brownian Motion
-    q_vals = c_shift + 1j * theta_grid
-    psi_true = q_vals * mu_true + 0.5 * (q_vals**2) * (sigma_true**2)
-
     axes[0, 1].plot(theta_grid, np.real(psi_hat), 'b-', label="Estimated Re$(\\hat{\\psi})$")
     axes[0, 1].plot(theta_grid, np.real(psi_true), 'r--', label="Theoretical Re$(\\psi)$")
     axes[0, 1].plot(theta_grid, np.imag(psi_hat), 'g-', label="Estimated Im$(\\hat{\\psi})$")
@@ -409,6 +345,7 @@ if __name__ == "__main__":
     axes[0, 1].legend(fontsize="small")
     axes[0, 1].grid(True, linestyle="--", alpha=0.5)
 
+    """
     # 3. Step-Dependent CDFs across s_grid
     for step_idx in range(0, cdf.shape[0], max(1, cdf.shape[0] // 5)):
         axes[1, 0].plot(x_grid, cdf[step_idx, :], label=f"Step {step_idx} ($\\Delta s$={np.diff(s_grid)[step_idx]:.3f})")
@@ -445,6 +382,7 @@ if __name__ == "__main__":
     axes[2, 1].set_ylabel("Value")
     axes[2, 1].legend(fontsize="small")
     axes[2, 1].grid(True, linestyle="--", alpha=0.5)
+    """
 
     plt.tight_layout()
     plt.show()
