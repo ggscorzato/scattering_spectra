@@ -1,6 +1,29 @@
 import numpy as np
 from classic_processes import (gen_brownian, gen_cauchy)
 
+def _default_s_grid(X_sub, noise_floor, theta_max, c=1.0, snr_mult=2.0, n_probe=256, n_steps=50):
+    """
+    Chooses a default s_grid starting at 0.0 using the same inputs as _estimate_theta_max,
+    guided by the estimated reliable frequency range theta_max and decay rate across X_sub.
+    """
+
+    abs_X = np.abs(X_sub)
+    nz = abs_X > 0.0
+    if not np.any(nz):
+        return np.linspace(0.0, 0.1 * n_steps, n_steps + 1)
+
+    safe_log = np.log(np.where(nz, abs_X, 1.0))
+    theta_ref = max(0.5 * theta_max, 1e-3)
+    q_ref = (c - 1.0) + 1j * theta_ref
+    terms_ref = np.where(nz, np.exp(q_ref * safe_log), 0.0 + 0.0j)
+    mag_ref = max(float(np.median(np.abs(np.mean(terms_ref, axis=0)))), 1e-12)
+
+    # Characteristic function magnitude scales like exp(-s * decay_rate)
+    decay_rate = max(-np.log(min(mag_ref, 1.0)), 1e-3)
+    ds = float(np.clip(0.25 / (decay_rate * (1.0 + 0.1 * theta_ref)), 0.01, 1.0))
+
+    return np.linspace(0.0, ds * n_steps, n_steps + 1)
+
 def _estimate_theta_max(X_sub, noise_floor, theta_hi, c=1.0, snr_mult=2.0, n_probe=256):
     """
     Estimates the highest reliable angular frequency |theta| where the empirical
@@ -54,7 +77,8 @@ def _estimate_theta_max(X_sub, noise_floor, theta_hi, c=1.0, snr_mult=2.0, n_pro
     theta_max = theta_est if theta_est > 0.0 else min(theta_hi, float(theta_probe[1]))
     return theta_max
 
-def estimate_fft_grids_timerange(X_paths, times_used, N_fft=2048, is_heavy_tailed=False, 
+
+def estimate_fft_grids_timerange(X_paths, t_grid, times_used, N_fft=2048, is_heavy_tailed=False, 
                        k_std=7.0, q_bounds=(0.0001, 0.9999), iqr_factor=3.0, 
                        theta_max=None, c=1.0, snr_mult=2.0, n_probe=256):
     """
@@ -65,6 +89,8 @@ def estimate_fft_grids_timerange(X_paths, times_used, N_fft=2048, is_heavy_taile
     ----------
     X_paths : numpy.ndarray
         2D array of sample trajectories with shape (N_samples, len(t_grid)).
+    t_grid : array-like
+        1D array of time points.
     times_used : array-like
         1D array of time indices to consider for the estimation (e.g., [3,4,5])
     N_fft : int, optional
@@ -78,80 +104,86 @@ def estimate_fft_grids_timerange(X_paths, times_used, N_fft=2048, is_heavy_taile
         Lower and upper quantile probabilities for extreme domain bounds. Default is (0.0001, 0.9999).
     iqr_factor : float, optional
         Multiplier for IQR expansion around quantiles in heavy-tailed mode. Default is 3.0.
+    theta_max : float or None, optional
+        Upper frequency cutoff |theta| <= theta_max. If None, estimated from SNR.
+    c : float, optional
+        Real shift parameter for Mellin transform. Default is 1.0.
+    snr_mult : float, optional
+        SNR multiplier above noise_floor when estimating theta_max. Default is 2.0.
+    n_probe : int, optional
+        Number of probe frequencies when estimating theta_max. Default is 256.
         
     Returns
     -------
     dict
-        Dictionary containing x_grid, theta_grid, dx, dtheta, noise_floor, x_min, x_max.
+        Dictionary containing x_grid, theta_grid, s_grid, dx, dtheta, theta_max, noise_floor.
     """
+    X_paths = np.asarray(X_paths, dtype=float)
+    t_grid = np.asarray(t_grid, dtype=float)
     N_samples = X_paths.shape[0]
+    N_fft = max(8, 1 << (int(N_fft) - 1).bit_length())
+
     L_xt = np.zeros(len(times_used))
     xt_min = np.zeros(len(times_used))
-    sub_idx = -1
-    for t_idx in times_used:
-        sub_idx = sub_idx+1
+    for sub_idx, t_idx in enumerate(times_used):
         X_t = X_paths[:, t_idx]    
         if is_heavy_tailed:
-            # Robust quantile and Interquartile Range (IQR) bounds
             q_low, q_high = np.quantile(X_t, q_bounds)
             q25, q75 = np.percentile(X_t, [25, 75])
             iqr = q75 - q25
             
-            # Fallback if IQR collapses
             if iqr == 0:
                 iqr = np.std(X_t) if np.std(X_t) > 0 else 1.0
                 
-            x_min = q_low - iqr_factor * iqr
-            x_max = q_high + iqr_factor * iqr
-            #print(f"DEBUG - Heavy-tailed mode: q_low={q_low:.4f}, q_high={q_high:.4f}, IQR={iqr:.4f}, x_min={x_min:.4f}, x_max={x_max:.4f}")
+            x_min_t = q_low - iqr_factor * iqr
+            x_max_t = q_high + iqr_factor * iqr
         else:
-            # Standard moment-based + standard quantile bounds
             mu = np.mean(X_t)
             sigma = np.std(X_t)
             if sigma == 0:
                 sigma = 1.0
                 
             q_low, q_high = np.quantile(X_t, [0.001, 0.999])
-            x_min = min(mu - k_std * sigma, q_low)
-            x_max = max(mu + k_std * sigma, q_high)
+            x_min_t = min(mu - k_std * sigma, q_low)
+            x_max_t = max(mu + k_std * sigma, q_high)
         
-        L_xt[sub_idx] = x_max - x_min
-        xt_min[sub_idx] = x_min
+        L_xt[sub_idx] = x_max_t - x_min_t
+        xt_min[sub_idx] = x_min_t
 
-    L_x = np.mean(L_xt)
-    x_min = np.mean(xt_min)
+    L_x = float(np.mean(L_xt))
+    x_min = float(np.mean(xt_min))
+    if L_x <= 0.0:
+        L_x = 1.0
+
     noise_floor = 1.5 / np.sqrt(N_samples)
+    dx = L_x / N_fft
+    dtheta = (2.0 * np.pi) / L_x
+    theta_nyquist = np.pi / dx
 
-    # Initial un-capped Nyquist frequency from N_fft and L_x
-    dx_init = L_x / N_fft
-    theta_nyquist_init = np.pi / dx_init
-
-    # Cap frequency range at theta_max by adjusting N_fft (power of 2)
     if theta_max is None:
         theta_max = _estimate_theta_max(
             X_paths[:, times_used],
             noise_floor=noise_floor,
-            theta_hi=theta_nyquist_init,
+            theta_hi=theta_nyquist,
             c=c,
             snr_mult=snr_mult,
+            n_probe=n_probe,
         )
+    else:
+        theta_max = min(float(theta_max), float(theta_nyquist))
 
-    dtheta_init = 2.0 * np.pi / L_x
-    n_target = max(8, int(2 * np.ceil(theta_max / dtheta_init)))
-    N_fft = min(N_fft, 1 << (n_target - 1).bit_length())
-    N_fft = max(8, N_fft)
-    
-    dx = L_x / N_fft
-    dtheta = 2.0 * np.pi / L_x
+    # Keep full N_fft resolution; do not shrink N_fft when capping theta_max
     x_grid = x_min + np.arange(N_fft) * dx
     theta_grid = np.fft.fftshift(np.fft.fftfreq(N_fft, d=dx) * 2.0 * np.pi)
-    
+    s_grid = np.log(t_grid)
 
     return {
         'x_grid': x_grid,
         'theta_grid': theta_grid,
+        's_grid': s_grid,
         'dx': dx,
         'dtheta': dtheta,
+        'theta_max': theta_max,
         'noise_floor': noise_floor
     }
 
@@ -357,7 +389,7 @@ if __name__ == "__main__":
     if t_dep:
         grid_struct = estimate_fft_grids_all_times(X_paths, t_grid, N_fft=2048, is_heavy_tailed=True)
     else:
-        grid_struct = estimate_fft_grids_timerange(X_paths, tuse, N_fft=2048, is_heavy_tailed=True)
+        grid_struct = estimate_fft_grids_timerange(X_paths, t_grid, tuse, N_fft=2048, is_heavy_tailed=True)
 
     # A3. Output shape checks
     print("Grids for Cauchy process (Heavy-Tailed):")
@@ -375,7 +407,7 @@ if __name__ == "__main__":
     if t_dep:
         grid_struct = estimate_fft_grids_all_times(X_paths, t_grid, N_fft=2048, is_heavy_tailed=False)
     else:
-        grid_struct = estimate_fft_grids_timerange(X_paths, tuse, N_fft=2048, is_heavy_tailed=False)
+        grid_struct = estimate_fft_grids_timerange(X_paths, t_grid, tuse, N_fft=2048, is_heavy_tailed=False)
 
     # B3. Output shape checks
     print("Grids for Brownian process (Light-Tailed):")

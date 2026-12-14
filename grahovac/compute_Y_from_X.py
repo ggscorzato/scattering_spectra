@@ -1,9 +1,8 @@
 import numpy as np
 import pkg_resources
 import scipy.interpolate as interpolate
-import scipy.signal as signal
-import matplotlib.pyplot as plt
 import scipy.fft as fft
+import matplotlib.pyplot as plt
 
 from classic_processes import  (gen_brownian, gen_gbm, gen_fbm, gen_cir, gen_cauchy, gen_gamma, gen_variance_gamma, gen_alpha_stable,
                                 grahovac_psi_brownian, grahovac_psi_fbm, grahovac_psi_cauchy, grahovac_psi_alpha_stable)
@@ -13,7 +12,7 @@ print(f"NumPy version: {pkg_resources.get_distribution('numpy').version}")
 # =====================================================================
 # MODULE 1: Complex Empirical Mellin Transform (CEMT)
 # =====================================================================
-def compute_cemt(X, theta_grid, c=1.0):
+def compute_cemt(X, theta_grid, c=1.0, theta_chunk_size=128):
     """
     Computes the Complex Empirical Mellin Transform at q = c + i*theta.
     
@@ -30,17 +29,26 @@ def compute_cemt(X, theta_grid, c=1.0):
         X = X[:, None]
     N_paths, K_times = X.shape
     theta_vec = np.asarray(theta_grid, dtype=float).ravel()  # Ensure theta_grid is 1D
-    
+    N_theta = theta_vec.size
+
     # Compute log-transformed paths for phase calculation: Y = log|X|
     abs_X = np.abs(X)      # (N_paths, K_times)
     nz = abs_X > 0.0
-    safe_log = np.log(np.where(nz, abs_X, 1.0))
-    
-    # q has shape (N_theta, 1, 1); safe_log has shape (1, N_paths, K_times)
-    q = (c - 1.0) + 1j * theta_vec[:, None, None]
-    terms = np.where(nz[None, :, :], np.exp(q * safe_log[None, :, :]), 0.0 + 0.0j)
-            
-    M_hat = np.mean(terms, axis=1)  # (N_theta, K_times)
+    # 2D amplitude weights independent of theta: shape (N_paths, K_times)
+    safe_abs = np.where(nz, abs_X, 1.0)
+    weights = np.where(nz, safe_abs ** (c - 1.0), 0.0)
+    log_abs = np.where(nz, np.log(safe_abs), 0.0)
+
+    M_hat = np.empty((N_theta, K_times), dtype=np.complex128)
+
+    for start in range(0, N_theta, theta_chunk_size):
+        end = min(start + theta_chunk_size, N_theta)
+        theta_chunk = theta_vec[start:end, None, None]  # (chunk, 1, 1)
+
+        # Only angular phase varies with theta; weights already zero out non-positive X
+        phase = np.exp(1j * theta_chunk * log_abs[None, :, :])
+        M_hat[start:end] = np.mean(weights[None, :, :] * phase, axis=1)
+
     return M_hat
 
 
@@ -82,74 +90,94 @@ def extract_psi(M_hat, t_grid, c=1.0):
 # =====================================================================
 # MODULE 3: Fourier Inversion & Exponential Untilted CDF Construction
 # =====================================================================
-def compute_increment_cdf_fft(psi_hat, theta_grid, s_grid, c=1.0):
+def compute_increment_cdf_fft(psi_hat, theta_grid, s_grid, c=0.0, theta_max=None, taper_fraction=0.25):
     """
-    Inverts the characteristic exponent using scipy.fft.ifft to obtain 
-    the increment CDF F_dL(x) and its corresponding x_grid across an arbitrary s_grid.
-    
-    Parameters:
-        psi_hat (ndarray): Estimated psi(c + i*theta) of length N_theta.
-        theta_grid (ndarray): Symmetric frequency grid [-Theta_max, Theta_max].
-        s_grid (ndarray): Arbitrary time grid s_grid (e.g., log(t_grid)).
-        c (float): Real shift parameter.
-        
-    Returns:
-        cdfs (ndarray): Array of CDFs of shape (len(s_grid) - 1, N) evaluated on x_grid.
-        x_grid (ndarray): Automatically generated spatial grid matching FFT resolution.
-        delta_s (ndarray): The non-uniform step sizes delta_s_i = s_{i+1} - s_i of shape (len(s_grid) - 1,).
-    """
-    s_grid = np.asarray(s_grid)
-        
-    # Compute non-uniform step sizes delta_s_i = s_{i+1} - s_i
-    delta_s = np.diff(s_grid)
+    Inverts the characteristic exponent using scipy.fft.ifft with a smooth
+    frequency taper to obtain the increment CDF F_dL(x) and spatial grid x_grid.
 
+    Parameters
+    ----------
+    psi_hat : ndarray
+        Estimated psi(c + i*theta) of length N_theta.
+    theta_grid : ndarray
+        Frequency grid of length N_theta.
+    s_grid : ndarray
+        Arbitrary time grid s_grid (e.g., log(t_grid)).
+    c : float, optional
+        Real shift parameter. Use 0.0 for direct characteristic-function inversion
+        without an extra spatial exponential weight. Default is 0.0.
+    theta_max : float or None, optional
+        Outer frequency cutoff; frequencies with |theta| >= theta_max are zeroed.
+        If None, uses max(|theta_grid|).
+    taper_fraction : float, optional
+        Fraction of [0, theta_max] over which a smooth cosine roll-off tapers
+        the spectrum to 0.0 (clamped to [0.0, 1.0]). Default is 0.25.
+
+    Returns
+    -------
+    cdfs : ndarray
+        Array of CDFs of shape (len(s_grid) - 1, N) evaluated on x_grid.
+    x_grid : ndarray
+        Spatial grid matching FFT resolution.
+    """
+    s_grid = np.asarray(s_grid, dtype=float)
+    theta_grid = np.asarray(theta_grid, dtype=float)
+    psi_hat = np.asarray(psi_hat, dtype=complex)
+
+    delta_s = np.diff(s_grid)
     N = len(theta_grid)
     d_theta = theta_grid[1] - theta_grid[0]
-    
-    # 1. Estimate psi(c) via interpolation at theta=0 to normalize the tilt
-    psi_c = np.real(np.interp(0.0, theta_grid, np.real(psi_hat)))
-    
-    # 2. Compute spatial grid x_grid dual to theta_grid
-    # dx = 2*pi / (N * d_theta)
-    dx = (2 * np.pi) / (N * d_theta)
-    x_max = (N // 2) * dx
-    x_grid = np.linspace(-x_max, x_max, N)
-    
-    # Initialize array to store CDFs for each grid step
-    cdfs = np.zeros((len(delta_s), N))
 
-    # 3. Compute CDF for each arbitrary step delta_s_i
+    # 1. Normalize exponent at theta = 0 so phi(0) = 1
+    psi_c = float(np.real(np.interp(0.0, theta_grid, np.real(psi_hat))))
+
+    # 2. Consistent spatial grid x_grid dual to theta_grid
+    dx = (2.0 * np.pi) / (N * d_theta)
+    x_grid = (np.arange(N) - N // 2) * dx
+
+    # 3. Build smooth window (passband = 1, cosine roll-off to 0, stopband = 0)
+    theta_cutoff = float(np.max(np.abs(theta_grid))) if theta_max is None else float(theta_max)
+    taper_frac = float(np.clip(taper_fraction, 0.0, 1.0))
+    taper_start = (1.0 - taper_frac) * theta_cutoff
+
+    abs_theta = np.abs(theta_grid)
+    window = np.ones(N, dtype=float)
+
+    if taper_frac > 0.0 and theta_cutoff > taper_start:
+        roll_mask = (abs_theta > taper_start) & (abs_theta < theta_cutoff)
+        u = (abs_theta[roll_mask] - taper_start) / (theta_cutoff - taper_start)
+        # Smooth C^1 cosine roll-off from 1.0 down to 0.0
+        window[roll_mask] = 0.5 * (1.0 + np.cos(np.pi * u))
+
+    window[abs_theta >= theta_cutoff] = 0.0
+
+    psi_centered = np.where(window > 0.0, psi_hat - psi_c, 0.0 + 0.0j)
+    cdfs = np.zeros((len(delta_s), N), dtype=float)
+
+    # 4. Invert tapered characteristic function for each step delta_s_i
     for i, ds in enumerate(delta_s):
-        # Tilted Characteristic Function for increment ds
-        phi_tilted = np.exp(ds * (psi_hat - psi_c))
-        
-        # Shift frequency domain zero from middle to index 0 for standard IFFT
-        phi_shifted = fft.ifftshift(phi_tilted)
-        
-        # Run IFFT and scale by (N * d_theta / 2pi) to get probability density
-        p_tilde_shifted = fft.ifft(phi_shifted) * (N * d_theta / (2 * np.pi))
-        
-        # Shift spatial output back so x=0 is in the middle
-        p_tilde = np.real(fft.fftshift(p_tilde_shifted))
-        
-        # Clean up numerical artifacts & Untilt
-        p_tilde = np.maximum(p_tilde, 0.0)  # Remove minor negative values from FFT ringing
-        p_true = p_tilde * np.exp(-c * x_grid)
-        
-        # Normalize PDF and integrate to compute CDF
-        pdf_norm = np.trapz(p_true, x_grid)
-        if pdf_norm > 0:
-            pdf = p_true / pdf_norm
-        else:
-            raise ValueError(f"PDF integration yielded 0 at step {i} (delta_s={ds}). Ensure theta_grid covers enough decay.")
-            
-        cdf = np.cumsum(pdf) * dx
-        cdfs[i, :] = np.clip(cdf, 0.0, 1.0)  # Ensure strict bounds [0, 1]
-    
-    return cdfs, x_grid
+        phi_tilted = np.where(window > 0.0, window * np.exp(ds * psi_centered), 0.0 + 0.0j)
 
-import numpy as np
-from scipy import interpolate
+        phi_shifted = fft.ifftshift(phi_tilted)
+        p_tilde_shifted = fft.ifft(phi_shifted) * (N * d_theta / (2.0 * np.pi))
+        p_tilde = np.real(fft.fftshift(p_tilde_shifted))
+
+        p_clean = np.maximum(p_tilde, 0.0)
+        if c != 0.0:
+            p_clean = p_clean * np.exp(-c * x_grid)
+
+        pdf_norm = np.trapz(p_clean, dx=dx)
+        if pdf_norm > 0.0:
+            pdf = p_clean / pdf_norm
+        else:
+            raise ValueError(
+                f"PDF integration yielded 0 at step {i} (delta_s={ds}). Ensure theta_grid covers enough decay."
+            )
+
+        cdf = np.cumsum(pdf) * dx
+        cdfs[i, :] = np.clip(cdf, 0.0, 1.0)
+
+    return cdfs, x_grid
 
 # =====================================================================
 # MODULE 4: Levy Path Sampler (Inverse Transform Method) - Irregular Grid
@@ -205,7 +233,7 @@ def sample_levy_process(cdfs, x_grid, s_grid, N_paths=1):
         # Accumulate path value
         L[:, k + 1] = L[:, k] + delta_L_k
 
-    return s_grid, L
+    return L
 
 # =====================================================================
 # MODULE 5: Compute the generalized Inverse Lamperti Transform for stochastic self similar process X(t)
@@ -267,55 +295,73 @@ if __name__ == "__main__":
     # -----------------------------------------------------------------
     # Step 0: Synthetic Data Generation (refer to classic_processes.py)
     # -----------------------------------------------------------------
-    print("Module 0: Synthetic Data Generation & Estimating optimal theta_grid bounds...")
-    t_grid = np.linspace(1.0, 5.0, 50)
+    print("Module 0: Synthetic Data Generation")
+    t_grid = np.linspace(1.0, 10.0, 100)
     print("t_grid shape:", t_grid.shape)
     N_samples = 100000
-    use_last = 10
+    use_last = 50
     num_t = len(t_grid)
     times_used = [i for i in range(num_t-use_last, num_t)]
+    c_shift = 1.0  # Real shift parameter for Mellin transform
 
     # chose process
     S0 = 0.0 # must be 0 for self-similarity
     mu = 0.0 # must be 0 for self-similarity
     gamma = 1.0
     sigma = 1.0
+    alpha = 1.5
 
     # select the synthetic process to generate
-    X_synthetic = gen_cauchy(t_grid, S0, gamma, N=N_samples)
+    X_synthetic = gen_brownian(t_grid, S0, mu, sigma, N=N_samples)
+    #X_synthetic = gen_cauchy(t_grid, S0, gamma, N=N_samples)
     #X_synthetic = gen_alpha_stable(t_grid, S0, alpha, sigma, N=N_samples)
-    #X_synthetic = gen_brownian(t_grid, S0, mu, sigma, N=N_samples)
 
-    # estimate grid
-    grid_struct = estimate_fft_grids_timerange(X_synthetic, times_used, N_fft=2048, is_heavy_tailed=False, 
+    print("Module 0.1: Estimating optimal theta_grid bounds...")
+    grid_struct = estimate_fft_grids_timerange(X_synthetic, t_grid, times_used, 
+                                               N_fft=2048, is_heavy_tailed=False, 
                                                snr_mult=30, theta_max=1.0)
 
     theta_grid = grid_struct['theta_grid']
-    print("theta_grid shape:", theta_grid.shape)
-    s_grid = grid_struct['x_grid']
-    c_shift = 1.0  # Real shift parameter for Mellin transform
+    theta_max = grid_struct['theta_max']
+    freq_mask = np.abs(theta_grid) <= theta_max
+    print("theta_grid shape:", theta_grid.shape, "| active points:", int(np.sum(freq_mask)), "| theta_max:", theta_max)
+    mid_idx = int(np.ceil(len(theta_grid) / 2)) - 1
+    print("theta_grid min, med, max:", theta_grid[0], theta_grid[mid_idx], theta_grid[-1])
+    x_grid = grid_struct['x_grid']
+    print("x_grid shape:", x_grid.shape)
+    mid_idx = int(np.ceil(len(x_grid) / 2)) - 1
+    print("x_grid min, med, max:", x_grid[0], x_grid[mid_idx], x_grid[-1])
+    s_grid = grid_struct['s_grid']
+    print("s_grid shape:", s_grid.shape)
+    mid_idx = int(np.ceil(len(s_grid) / 2)) - 1
+    print("s_grid min, med, max:", s_grid[0], s_grid[mid_idx], s_grid[-1])
+    t_grid = t_grid[times_used]
+    s_grid = s_grid[times_used]
 
     print("Module 0.5: Analytical psi(theta)")
-    # choose the correct characteristic exponent function based on the synthetic process
-    psi_true = grahovac_psi_cauchy(theta_grid, gamma)
-    #psi_true = grahovac_psi_alpha_stable(theta_grid, alpha, sigma)
-    #psi_true = grahovac_psi_brownian(theta_grid, sigma)
+    psi_true = np.zeros_like(theta_grid, dtype=complex)
+    psi_true[freq_mask] = grahovac_psi_brownian(theta_grid[freq_mask], sigma)
+    #psi_true[freq_mask] = grahovac_psi_cauchy(theta_grid[freq_mask], gamma)
+    #psi_true[freq_mask] = grahovac_psi_alpha_stable(theta_grid[freq_mask], alpha, sigma)
 
     print("Module 1: Computing Complex Empirical Mellin Transform...")
-    M_hat = compute_cemt(X_synthetic, theta_grid, c=c_shift)
+    M_hat = np.zeros((len(theta_grid), len(times_used)), dtype=np.complex128)
+    M_hat[freq_mask, :] = compute_cemt(X_synthetic[:, times_used], theta_grid[freq_mask], c=c_shift)
     
     print("Module 2: Extracting scaling exponent psi(c + i*theta)...")
-    psi_hat = extract_psi(M_hat[:,times_used], t_grid[times_used], c=c_shift)
+    psi_hat = np.zeros(len(theta_grid), dtype=complex)
+    psi_hat[freq_mask] = extract_psi(M_hat[freq_mask, :], t_grid, c=c_shift)
     print("psi_hat shape:", psi_hat.shape)
     
     print("Module 3: Inverting Fourier transform to compute CDF...")
-    #cdf, x_grid = compute_increment_cdf_fft(psi_hat, theta_grid, s_grid, c=c_shift)
+    cdf, x_grid = compute_increment_cdf_fft(psi_hat, theta_grid, s_grid, c=0.0, theta_max=None, taper_fraction=0.25)
     
     print("Module 4: Sampling Levy Process trajectories...")
-    #s_grid, L_paths = sample_levy_process(cdf, x_grid, s_grid, X_synthetic)
+    L_paths = sample_levy_process(cdf, x_grid, s_grid, N_paths = 1000)
 
     print("Module 5: Computing Stationary Process Y(s)...")
-    #Y = compute_L_multifractal_dilation(X_synthetic, t_grid, L_paths, s_grid)
+    Y = compute_L_multifractal_dilation(X_synthetic[:,times_used], t_grid, 
+                                        L_paths, s_grid)
     
     print("--- PIPELINE EXECUTION COMPLETE ---")
 
@@ -328,24 +374,23 @@ if __name__ == "__main__":
     plt.subplots_adjust(hspace=0.35, wspace=0.25)
 
     # 1. Trajectories of Synthetic Input Process X(t)
-    axes[0, 0].plot(t_grid, X_synthetic[:20, :].T, alpha=0.5, linewidth=1)
+    axes[0, 0].plot(t_grid, X_synthetic[:20, times_used].T, alpha=0.5, linewidth=1)
     axes[0, 0].set_title("Input Process Trajectories $X(t)$ (First 20 Paths)")
     axes[0, 0].set_xlabel("Time $t$")
     axes[0, 0].set_ylabel("$X(t)$")
     axes[0, 0].grid(True, linestyle="--", alpha=0.5)
 
     # 2. Estimated Exponent psi_hat vs Theoretical Benchmark
-    axes[0, 1].plot(theta_grid, np.real(psi_hat), 'b-', label="Estimated Re$(\\hat{\\psi})$")
-    axes[0, 1].plot(theta_grid, np.real(psi_true), 'r--', label="Theoretical Re$(\\psi)$")
-    axes[0, 1].plot(theta_grid, np.imag(psi_hat), 'g-', label="Estimated Im$(\\hat{\\psi})$")
-    axes[0, 1].plot(theta_grid, np.imag(psi_true), 'm--', label="Theoretical Im$(\\psi)$")
+    axes[0, 1].plot(theta_grid[freq_mask], np.real(psi_hat[freq_mask]), 'b-', label="Estimated Re$(\\hat{\\psi})$")
+    axes[0, 1].plot(theta_grid[freq_mask], np.real(psi_true[freq_mask]), 'r--', label="Theoretical Re$(\\psi)$")
+    axes[0, 1].plot(theta_grid[freq_mask], np.imag(psi_hat[freq_mask]), 'g-', label="Estimated Im$(\\hat{\\psi})$")
+    axes[0, 1].plot(theta_grid[freq_mask], np.imag(psi_true[freq_mask]), 'm--', label="Theoretical Im$(\\psi)$")
     axes[0, 1].set_title("Exponent $\\psi(c + i\\theta)$ vs Theoretical")
     axes[0, 1].set_xlabel("Frequency $\\theta$")
     axes[0, 1].set_ylabel("$\\psi$")
     axes[0, 1].legend(fontsize="small")
     axes[0, 1].grid(True, linestyle="--", alpha=0.5)
 
-    """
     # 3. Step-Dependent CDFs across s_grid
     for step_idx in range(0, cdf.shape[0], max(1, cdf.shape[0] // 5)):
         axes[1, 0].plot(x_grid, cdf[step_idx, :], label=f"Step {step_idx} ($\\Delta s$={np.diff(s_grid)[step_idx]:.3f})")
@@ -382,7 +427,6 @@ if __name__ == "__main__":
     axes[2, 1].set_ylabel("Value")
     axes[2, 1].legend(fontsize="small")
     axes[2, 1].grid(True, linestyle="--", alpha=0.5)
-    """
 
     plt.tight_layout()
     plt.show()
