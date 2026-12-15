@@ -55,37 +55,61 @@ def compute_cemt(X, theta_grid, c=1.0, theta_chunk_size=128):
 # =====================================================================
 # MODULE 2: Extract Scaling Exponent psi(c + i*theta)
 # =====================================================================
-def extract_psi(M_hat, t_grid, c=1.0):
+def extract_psi(M_hat, t_grid, c=1.0, noise_floor=0, snr_mult=2.0):
     """
-    Extracts psi(c + i*theta) via linear regression of log-magnitude and unwrapped phase 
-    against log(t).
-    
-    Parameters:
-        M_hat (ndarray): Matrix of shape (N_theta, K_times) from Module 1.
-        t_grid (ndarray): Array of time points t_k.
-        c (float): Real shift parameter.
-        
-    Returns:
-        psi_hat (ndarray): Complex vector of length N_theta containing estimated psi(c + i*theta).
+    Robustly extracts psi(c + i*theta) from M_hat (shape: N_theta x K_times)
+    using amplitude-weighted regression on log|M| and incremental phase steps.
     """
+    M_hat = np.asarray(M_hat, dtype=complex)
+    t_grid = np.asarray(t_grid, dtype=float)
     N_theta, K_times = M_hat.shape
     psi_hat = np.zeros(N_theta, dtype=complex)
+
+    if K_times < 2:
+        return psi_hat
+
     log_t = np.log(t_grid)
     d_log_t = np.diff(log_t)
-    
+    min_mag = snr_mult * noise_floor
+
     for j in range(N_theta):
         M_j = M_hat[j, :]
-        
-        # 1. Real part: Regression of log|M| vs log(t)
-        log_abs_M = np.log(np.abs(M_j) + 1e-12)
-        slope_real, _ = np.polyfit(log_t, log_abs_M, 1)
-        
-        # 2. Imaginary part: Incremental phase differences (robust against unwrapping jumps)
-        phase_diffs = np.unwrap(np.angle(M_j))
-        slope_imag, _ = np.polyfit(log_t, phase_diffs, 1)  # Optional: constrain to principal value
+        mag = np.abs(M_j)
+
+        # Keep only time steps above the empirical noise floor (fallback to all if too few)
+        valid = mag > min_mag
+        if np.sum(valid) < 2:
+            valid = np.ones(K_times, dtype=bool)
+
+        # 1. Real part: weighted linear regression of log|M| vs log(t)
+        log_t_v = log_t[valid]
+        log_mag_v = np.log(np.maximum(mag[valid], 1e-15))
+        w_real = mag[valid] / (np.max(mag[valid]) + 1e-15)
+        if np.ptp(log_t_v) > 0.0:
+            slope_real, _ = np.polyfit(log_t_v, log_mag_v, 1, w=w_real)
+        else:
+            slope_real = 0.0
+
+        # 2. Imaginary part: weighted slope of incremental phase differences vs d_log_t
+        d_phase = np.angle(M_j[1:] * np.conj(M_j[:-1]))
+        w_step = mag[1:] * mag[:-1]
+        step_valid = (w_step > 0.0) & (np.abs(d_log_t) > 0.0)
+        if min_mag > 0.0:
+            step_valid = step_valid & (mag[1:] > min_mag) & (mag[:-1] > min_mag)
+
+        if np.any(step_valid):
+            w_s = w_step[step_valid]
+            dp_s = d_phase[step_valid]
+            dt_s = d_log_t[step_valid]
+            denom = np.sum(w_s * (dt_s ** 2))
+            slope_imag = (np.sum(w_s * dp_s * dt_s) / denom) if denom > 0.0 else 0.0
+        else:
+            slope_imag = 0.0
+
         psi_hat[j] = slope_real + 1j * slope_imag
-        
+
     return psi_hat
+
 
 # =====================================================================
 # MODULE 3: Fourier Inversion & Exponential Untilted CDF Construction
@@ -239,48 +263,33 @@ def sample_levy_process(cdfs, x_grid, s_grid, N_paths=1):
 # MODULE 5: Compute the generalized Inverse Lamperti Transform for stochastic self similar process X(t)
 # with Levi process L(s). Assume Λ=[1,∞) and T=[1,∞) and use Grahovac's Lemma 2.1, Lemma 4.1, and Theorem 4.2.
 # =====================================================================
-
 def compute_L_multifractal_dilation(X, t_grid, L, s_grid):
     """
-    Computes the stationary process Y(s)
+    Computes the stationary process Y(s) = e^{L(s)} * X(e^s)
     for the dilation case: Lambda = [1, inf) and T = [1, inf).
-
-    Parameters:
-    -----------
-    X : numpy.ndarray, shape (N, len(t_grid))
-        Family of processes X_i(t), i=1,...N defined on t_grid (t >= 1).
-    t_grid : numpy.ndarray, shape (len(t_grid),)
-        Time grid for t >= 1.
-    L : numpy.ndarray, shape (N_L, len(s_grid))
-        Family of Levy processes L(s) starting at L(0) = 0 on s_grid (s >= 0).
-    s_grid : numpy.ndarray, shape (len(s_grid),)
-        Logarithmic time grid s = log(t) >= 0.
-
-    Returns:
-    --------
-    Y_process : numpy.ndarray, shape (N, len(s_grid))
-        Stationary processes Y(s) computed at time grid s = log(t_grid).
     """
     t_grid = np.asarray(t_grid)
     s_grid = np.asarray(s_grid)
-    
-    # Validation for the domain T = [1, inf)
+
     if np.any(t_grid < 1.0) or np.any(s_grid < 0.0):
         raise ValueError("Grid points for t must be >= 1.0 and s = log(t) >= 0.0 for Lambda = [1, inf).")
 
-    # 1. Compute Stationary Process Y(s) following converted Theorem 4.2
-    # Y(s) = e^{L(s)} * X(e^s)
-    # Evaluated at s_grid = log(t_grid)
-    
-    # Ensure dimensions match
-    N_X, T_len = X.shape
-    N_L, S_len = L.shape
-    
-    N = min(N_X, N_L)
-    
-    # Vectorized computation of Y(s) across realizations
-    exp_L = np.exp(L[:N, :])
-    Y_process = exp_L * X[:N, :]
+    X = np.asarray(X)
+    L = np.asarray(L)
+    if L.ndim == 1:
+        L = L[None, :]
+
+    N_X, _ = X.shape
+    N_L, _ = L.shape
+
+    if N_L == 1:
+        # Broadcast single deterministic scaling trajectory across all X paths
+        exp_L = np.exp(L)
+        Y_process = exp_L * X
+    else:
+        N = min(N_X, N_L)
+        exp_L = np.exp(L[:N, :])
+        Y_process = exp_L * X[:N, :]
 
     return Y_process
 
@@ -337,6 +346,7 @@ if __name__ == "__main__":
     print("s_grid min, med, max:", s_grid[0], s_grid[mid_idx], s_grid[-1])
     t_grid = t_grid[times_used]
     s_grid = s_grid[times_used]
+    noise_floor = grid_struct['noise_floor']
 
     print("Module 0.5: Analytical psi(theta)")
     psi_true = np.zeros_like(theta_grid, dtype=complex)
@@ -350,7 +360,7 @@ if __name__ == "__main__":
     
     print("Module 2: Extracting scaling exponent psi(c + i*theta)...")
     psi_hat = np.zeros(len(theta_grid), dtype=complex)
-    psi_hat[freq_mask] = extract_psi(M_hat[freq_mask, :], t_grid, c=c_shift)
+    psi_hat[freq_mask] = extract_psi(M_hat[freq_mask, :], t_grid, c=c_shift, noise_floor=noise_floor, snr_mult=2.0)
     print("psi_hat shape:", psi_hat.shape)
     
     print("Module 3: Inverting Fourier transform to compute CDF...")

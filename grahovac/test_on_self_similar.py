@@ -16,8 +16,8 @@ X = gen_brownian(t_grid, S0=0.0, mu=0.0, sigma=sigma, N=N_samples)
 
 # --- CHECK 1: Empirical psi_hat vs analytical psi_true ---
 theta_pos = np.linspace(0.05, 1.0, 100)
-M_hat = compute_cemt(X, theta_pos, c=0.0)
-psi_hat = extract_psi(M_hat, t_grid, c=0.0)
+M_hat = compute_cemt(X, theta_pos, c=1.0)
+psi_hat = extract_psi(M_hat, t_grid, c=1.0)
 psi_true = grahovac_psi_brownian(theta_pos, sigma)
 
 # Fit imaginary slope Im(psi_hat) ~ slope * theta
