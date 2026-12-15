@@ -307,7 +307,7 @@ if __name__ == "__main__":
     print("Module 0: Synthetic Data Generation")
     t_grid = np.linspace(1.0, 10.0, 100)
     print("t_grid shape:", t_grid.shape)
-    N_samples = 100000
+    N_samples = 1000000
     use_last = 50
     num_t = len(t_grid)
     times_used = [i for i in range(num_t-use_last, num_t)]

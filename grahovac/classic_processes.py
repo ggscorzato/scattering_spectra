@@ -35,15 +35,18 @@ def _prepare_inputs(theta_grid, t_grid, dtype=float):
 # =====================================================================
 def gen_brownian(t_grid, S0, mu, sigma, N=1):
     t_grid = np.asarray(t_grid, dtype=float).squeeze()
+    t0 = t_grid[0]
     dt = np.diff(t_grid)
     num_steps = len(t_grid)
     
     paths = np.zeros((N, num_steps))
-    paths[:, 0] = S0
-    
-    Z = np.random.normal(size=(N, num_steps - 1))
-    increments = mu * dt +sigma * np.sqrt(dt) * Z
-    paths[:, 1:] = S0 + np.cumsum(increments, axis=1)
+    Z0 = np.random.normal(size=N)
+    paths[:, 0] = S0 + mu * t0 + sigma * np.sqrt(t0) * Z0
+
+    if num_steps > 1:
+        Z = np.random.normal(size=(N, num_steps - 1))
+        increments = mu * dt + sigma * np.sqrt(dt) * Z
+        paths[:, 1:] = paths[:, [0]] + np.cumsum(increments, axis=1)
     
     return np.squeeze(paths)
 
@@ -157,15 +160,18 @@ def char_exp_cir(theta_grid, t_grid, S0, kappa, mu, sigma):
 # =====================================================================
 def gen_cauchy(t_grid, S0, gamma, N=1):
     t_grid = np.asarray(t_grid, dtype=float).squeeze()
+    t0 = t_grid[0]
     dt = np.diff(t_grid)
     num_steps = len(t_grid)
     
     paths = np.zeros((N, num_steps))
-    paths[:, 0] = S0
-    
-    U = np.random.uniform(0, 1, size=(N, num_steps - 1))
-    increments = gamma * dt * np.tan(np.pi * (U - 0.5))
-    paths[:, 1:] = S0 + np.cumsum(increments, axis=1)
+    U0 = np.random.uniform(0.0, 1.0, size=N)
+    paths[:, 0] = S0 + gamma * t0 * np.tan(np.pi * (U0 - 0.5))
+
+    if num_steps > 1:
+        U = np.random.uniform(0.0, 1.0, size=(N, num_steps - 1))
+        increments = gamma * dt * np.tan(np.pi * (U - 0.5))
+        paths[:, 1:] = paths[:, [0]] + np.cumsum(increments, axis=1)
     
     return np.squeeze(paths)
 
@@ -181,16 +187,17 @@ def grahovac_psi_cauchy(theta_grid, gamma):
 # =====================================================================
 def gen_gamma(t_grid, S0, gamma, lambda_param, N=1):
     t_grid = np.asarray(t_grid, dtype=float).squeeze()
+    t0 = t_grid[0]
     dt = np.diff(t_grid)
     num_steps = len(t_grid)
     
     paths = np.zeros((N, num_steps))
-    paths[:, 0] = S0
-    
-    shape = gamma * dt
     scale = 1.0 / lambda_param
-    increments = np.random.gamma(shape=shape, scale=scale, size=(N, num_steps - 1))
-    paths[:, 1:] = S0 + np.cumsum(increments, axis=1)
+    paths[:, 0] = S0 + np.random.gamma(shape=gamma * t0, scale=scale, size=N)
+
+    if num_steps > 1:
+        increments = np.random.gamma(shape=gamma * dt, scale=scale, size=(N, num_steps - 1))
+        paths[:, 1:] = paths[:, [0]] + np.cumsum(increments, axis=1)
     
     return np.squeeze(paths)
 
@@ -203,17 +210,20 @@ def char_exp_gamma(theta_grid, t_grid, S0, gamma, lambda_param):
 # =====================================================================
 def gen_variance_gamma(t_grid, S0, theta1, sigma, nu, N=1):
     t_grid = np.asarray(t_grid, dtype=float).squeeze()
+    t0 = t_grid[0]
     dt = np.diff(t_grid)
     num_steps = len(t_grid)
     
     paths = np.zeros((N, num_steps))
-    paths[:, 0] = S0
-    
-    dG = np.random.gamma(shape=dt / nu, scale=nu, size=(N, num_steps - 1))
-    Z = np.random.normal(size=(N, num_steps - 1))
-    
-    increments = theta1 * dG + sigma * np.sqrt(dG) * Z
-    paths[:, 1:] = S0 + np.cumsum(increments, axis=1)
+    G0 = np.random.gamma(shape=t0 / nu, scale=nu, size=N)
+    Z0 = np.random.normal(size=N)
+    paths[:, 0] = S0 + theta1 * G0 + sigma * np.sqrt(G0) * Z0
+
+    if num_steps > 1:
+        dG = np.random.gamma(shape=dt / nu, scale=nu, size=(N, num_steps - 1))
+        Z = np.random.normal(size=(N, num_steps - 1))
+        increments = theta1 * dG + sigma * np.sqrt(dG) * Z
+        paths[:, 1:] = paths[:, [0]] + np.cumsum(increments, axis=1)
     
     return np.squeeze(paths)
 
@@ -225,28 +235,38 @@ def char_exp_variance_gamma(theta_grid, t_grid, S0, theta1, sigma, nu):
 # =====================================================================
 # 9. Symmetric α-Stable Process
 # =====================================================================
+
+def _sample_sym_alpha_stable(alpha, size):
+    V = np.random.uniform(-np.pi / 2.0, np.pi / 2.0, size=size)
+    W = np.random.exponential(scale=1.0, size=size)
+
+    numerator = np.sin(alpha * V)
+    denominator = np.cos(V) ** (1.0 / alpha)
+    factor = (np.cos((1.0 - alpha) * V) / W) ** ((1.0 - alpha) / alpha)
+
+    return (numerator / denominator) * factor
+
 def gen_alpha_stable(t_grid, S0, alpha, sigma, N=1):
     t_grid = np.asarray(t_grid, dtype=float).squeeze()
+    if np.any(t_grid <= 1.0):
+        raise ValueError("t_grid must have all points > 1.0 for this generator.")
+
+    if alpha == 2:
+        return gen_brownian(t_grid, S0, mu=0.0, sigma=sigma * np.sqrt(2.0), N=N)
+
+    t0 = t_grid[0]
     dt = np.diff(t_grid)
     num_steps = len(t_grid)
-    
-    paths = np.zeros((N, num_steps))
-    paths[:, 0] = S0
-    
-    if alpha == 2:
-        return gen_brownian(t_grid, S0, mu=0, sigma=sigma * np.sqrt(2), N=N)
-    
-    V = np.random.uniform(-np.pi / 2, np.pi / 2, size=(N, num_steps - 1))
-    W = np.random.exponential(scale=1.0, size=(N, num_steps - 1))
-    
-    numerator = np.sin(alpha * V)
-    denominator = (np.cos(V))**(1.0 / alpha)
-    factor = (np.cos((1.0 - alpha) * V) / W)**((1.0 - alpha) / alpha)
-    
-    Y = numerator / denominator * factor
-    increments = sigma * (dt**(1.0 / alpha)) * Y
-    paths[:, 1:] = S0 + np.cumsum(increments, axis=1)
-    
+
+    paths = np.zeros((N, num_steps), dtype=float)
+    Y0 = _sample_sym_alpha_stable(alpha, size=N)
+    paths[:, 0] = S0 + sigma * (t0 ** (1.0 / alpha)) * Y0
+
+    if num_steps > 1:
+        Y = _sample_sym_alpha_stable(alpha, size=(N, num_steps - 1))
+        increments = sigma * (dt ** (1.0 / alpha)) * Y
+        paths[:, 1:] = paths[:, [0]] + np.cumsum(increments, axis=1)
+
     return np.squeeze(paths)
 
 def char_exp_alpha_stable(theta_grid, t_grid, S0, alpha, sigma):
