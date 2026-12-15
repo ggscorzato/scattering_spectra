@@ -308,7 +308,7 @@ if __name__ == "__main__":
     t_grid = np.linspace(1.0, 10.0, 100)
     print("t_grid shape:", t_grid.shape)
     N_samples = 1000000
-    use_last = 50
+    use_last = 99
     num_t = len(t_grid)
     times_used = [i for i in range(num_t-use_last, num_t)]
     c_shift = 1.0  # Real shift parameter for Mellin transform
