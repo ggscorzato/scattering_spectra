@@ -6,13 +6,13 @@ import matplotlib.pyplot as plt
 
 from classic_processes import  (gen_brownian, gen_gbm, gen_fbm, gen_cir, gen_cauchy, gen_gamma, gen_variance_gamma, gen_alpha_stable,
                                 grahovac_psi_brownian, grahovac_psi_fbm, grahovac_psi_cauchy, grahovac_psi_alpha_stable)
-from estimate_grids import estimate_fft_grids_all_times, estimate_fft_grids_timerange
+from estimate_grids import estimate_fft_grids_timerange
 
 print(f"NumPy version: {pkg_resources.get_distribution('numpy').version}")
 # =====================================================================
 # MODULE 1: Complex Empirical Mellin Transform (CEMT)
 # =====================================================================
-def compute_cemt(X, theta_grid, c=1.0, theta_chunk_size=128):
+def compute_cemt(X, theta_grid, c=1.0, max_memory_mb=1024):
     """
     Computes the Complex Empirical Mellin Transform at q = c + i*theta.
     
@@ -20,16 +20,23 @@ def compute_cemt(X, theta_grid, c=1.0, theta_chunk_size=128):
         X (ndarray): Array of shape (N_paths, K_times) containing sample trajectories.
         theta_grid (K_times, ndarray): Array of length N_theta with angular frequencies.
         c (float): Real shift parameter (default = 1.0).
+        max_memory_mb (float): Maximum memory in MB to use for chunking (default = 1024).
         
     Returns:
         M_hat (ndarray): Complex matrix of shape (N_theta, K_times) representing M(c + i*theta, t).
     """
+
     X = np.asarray(X)
     if X.ndim == 1:
         X = X[:, None]
     N_paths, K_times = X.shape
     theta_vec = np.asarray(theta_grid, dtype=float).ravel()  # Ensure theta_grid is 1D
     N_theta = theta_vec.size
+
+    # determine chunk size based on memory budget. Account for complex128 (16 bytes) plus intermediate temporaries (~2x per chunk)
+    bytes_per_theta = max(1, N_paths * K_times * 16 * 2)
+    budget_bytes = max(1.0, float(max_memory_mb)) * (1024.0 ** 2) # converts MB to bytes
+    theta_chunk_size = max(1, int(budget_bytes // bytes_per_theta))
 
     # Compute log-transformed paths for phase calculation: Y = log|X|
     abs_X = np.abs(X)      # (N_paths, K_times)
@@ -41,7 +48,9 @@ def compute_cemt(X, theta_grid, c=1.0, theta_chunk_size=128):
 
     M_hat = np.empty((N_theta, K_times), dtype=np.complex128)
 
+    print(f"Computing CEMT in chunks of {theta_chunk_size} theta points (total {N_theta})...")
     for start in range(0, N_theta, theta_chunk_size):
+        print(f"Processing theta index {start}")
         end = min(start + theta_chunk_size, N_theta)
         theta_chunk = theta_vec[start:end, None, None]  # (chunk, 1, 1)
 
@@ -321,13 +330,14 @@ if __name__ == "__main__":
     alpha = 1.5
 
     # select the synthetic process to generate
-    X_synthetic = gen_brownian(t_grid, S0, mu, sigma, N=N_samples)
-    #X_synthetic = gen_cauchy(t_grid, S0, gamma, N=N_samples)
+    heavy_tailed = True
+    #X_synthetic = gen_brownian(t_grid, S0, mu, sigma, N=N_samples)
+    X_synthetic = gen_cauchy(t_grid, S0, gamma, N=N_samples)
     #X_synthetic = gen_alpha_stable(t_grid, S0, alpha, sigma, N=N_samples)
 
     print("Module 0.1: Estimating optimal theta_grid bounds...")
     grid_struct = estimate_fft_grids_timerange(X_synthetic, t_grid, times_used, 
-                                               N_fft=2048, is_heavy_tailed=False, 
+                                               N_fft=2048, is_heavy_tailed=heavy_tailed, 
                                                snr_mult=30, theta_max=1.0)
 
     theta_grid = grid_struct['theta_grid']
@@ -348,10 +358,10 @@ if __name__ == "__main__":
     s_grid = s_grid[times_used]
     noise_floor = grid_struct['noise_floor']
 
-    print("Module 0.5: Analytical psi(theta)")
+    print("Module 0.2: Analytical psi(theta)")
     psi_true = np.zeros_like(theta_grid, dtype=complex)
-    psi_true[freq_mask] = grahovac_psi_brownian(theta_grid[freq_mask], sigma)
-    #psi_true[freq_mask] = grahovac_psi_cauchy(theta_grid[freq_mask], gamma)
+    #psi_true[freq_mask] = grahovac_psi_brownian(theta_grid[freq_mask], sigma)
+    psi_true[freq_mask] = grahovac_psi_cauchy(theta_grid[freq_mask], gamma)
     #psi_true[freq_mask] = grahovac_psi_alpha_stable(theta_grid[freq_mask], alpha, sigma)
 
     print("Module 1: Computing Complex Empirical Mellin Transform...")

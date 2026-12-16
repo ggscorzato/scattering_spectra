@@ -143,7 +143,7 @@ def estimate_fft_grids_timerange(X_paths, t_grid, times_used, N_fft=2048, is_hea
             if sigma == 0:
                 sigma = 1.0
                 
-            q_low, q_high = np.quantile(X_t, [0.001, 0.999])
+            q_low, q_high = np.quantile(X_t, [0.005, 0.995])
             x_min_t = min(mu - k_std * sigma, q_low)
             x_max_t = max(mu + k_std * sigma, q_high)
         
@@ -188,7 +188,7 @@ def estimate_fft_grids_timerange(X_paths, t_grid, times_used, N_fft=2048, is_hea
     }
 
 def estimate_fft_grids(X_t, N_fft=2048, is_heavy_tailed=False, 
-                       k_std=7.0, q_bounds=(0.0001, 0.9999), iqr_factor=3.0, theta_max=None):
+                       k_std=7.0, q_bounds=(0.005, 0.995), iqr_factor=3.0, theta_max=None):
     """
     Estimates optimal spatial (x_grid) and frequency (theta_grid) domains 
     for Inverse Fourier Transforms at a single time step t.
@@ -205,7 +205,7 @@ def estimate_fft_grids(X_t, N_fft=2048, is_heavy_tailed=False,
     k_std : float, optional
         Multiplier for standard deviation in light-tailed mode. Default is 7.0.
     q_bounds : tuple of float, optional
-        Lower and upper quantile probabilities for extreme domain bounds. Default is (0.0001, 0.9999).
+        Lower and upper quantile probabilities for extreme domain bounds. Default is (0.005, 0.995).
     iqr_factor : float, optional
         Multiplier for IQR expansion around quantiles in heavy-tailed mode. Default is 3.0.
         
