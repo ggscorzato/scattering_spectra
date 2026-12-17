@@ -1,18 +1,22 @@
 import numpy as np
 import pkg_resources
 import scipy.interpolate as interpolate
-import scipy.fft as fft
 import matplotlib.pyplot as plt
 
 from classic_processes import  (gen_brownian, gen_gbm, gen_fbm, gen_cir, gen_cauchy, gen_gamma, gen_variance_gamma, gen_alpha_stable,
                                 grahovac_psi_brownian, grahovac_psi_fbm, grahovac_psi_cauchy, grahovac_psi_alpha_stable)
 from estimate_grids import estimate_fft_grids_timerange
+from cdf_alternative_integrations import (estimate_x_grid_from_psi,
+                                          compute_increment_cdf_fft,
+                                          compute_increment_cdf_fft_gil_pelaez, 
+                                          compute_increment_cdf_fft_phase_gl, 
+                                          compute_increment_cdf_fft_tikhonov)
 
 print(f"NumPy version: {pkg_resources.get_distribution('numpy').version}")
 # =====================================================================
 # MODULE 1: Complex Empirical Mellin Transform (CEMT)
 # =====================================================================
-def compute_cemt(X, theta_grid, c=1.0, max_memory_mb=1024):
+def compute_cemt(X, theta_grid, c=1.0, max_memory_gb=8):
     """
     Computes the Complex Empirical Mellin Transform at q = c + i*theta.
     
@@ -20,7 +24,7 @@ def compute_cemt(X, theta_grid, c=1.0, max_memory_mb=1024):
         X (ndarray): Array of shape (N_paths, K_times) containing sample trajectories.
         theta_grid (K_times, ndarray): Array of length N_theta with angular frequencies.
         c (float): Real shift parameter (default = 1.0).
-        max_memory_mb (float): Maximum memory in MB to use for chunking (default = 1024).
+        max_memory_gb (float): Maximum memory in GB to use for chunking (default = 8).
         
     Returns:
         M_hat (ndarray): Complex matrix of shape (N_theta, K_times) representing M(c + i*theta, t).
@@ -35,8 +39,9 @@ def compute_cemt(X, theta_grid, c=1.0, max_memory_mb=1024):
 
     # determine chunk size based on memory budget. Account for complex128 (16 bytes) plus intermediate temporaries (~2x per chunk)
     bytes_per_theta = max(1, N_paths * K_times * 16 * 2)
-    budget_bytes = max(1.0, float(max_memory_mb)) * (1024.0 ** 2) # converts MB to bytes
+    budget_bytes = max(1.0, float(max_memory_gb)) * (1024.0 ** 3) # converts GB to bytes
     theta_chunk_size = max(1, int(budget_bytes // bytes_per_theta))
+    print(f"Chunking theta into {theta_chunk_size} points per iteration (total {N_theta}) to respect memory budget of {max_memory_gb} GB.") 
 
     # Compute log-transformed paths for phase calculation: Y = log|X|
     abs_X = np.abs(X)      # (N_paths, K_times)
@@ -120,97 +125,6 @@ def extract_psi(M_hat, t_grid, c=1.0, noise_floor=0, snr_mult=2.0):
     return psi_hat
 
 
-# =====================================================================
-# MODULE 3: Fourier Inversion & Exponential Untilted CDF Construction
-# =====================================================================
-def compute_increment_cdf_fft(psi_hat, theta_grid, s_grid, c=0.0, theta_max=None, taper_fraction=0.25):
-    """
-    Inverts the characteristic exponent using scipy.fft.ifft with a smooth
-    frequency taper to obtain the increment CDF F_dL(x) and spatial grid x_grid.
-
-    Parameters
-    ----------
-    psi_hat : ndarray
-        Estimated psi(c + i*theta) of length N_theta.
-    theta_grid : ndarray
-        Frequency grid of length N_theta.
-    s_grid : ndarray
-        Arbitrary time grid s_grid (e.g., log(t_grid)).
-    c : float, optional
-        Real shift parameter. Use 0.0 for direct characteristic-function inversion
-        without an extra spatial exponential weight. Default is 0.0.
-    theta_max : float or None, optional
-        Outer frequency cutoff; frequencies with |theta| >= theta_max are zeroed.
-        If None, uses max(|theta_grid|).
-    taper_fraction : float, optional
-        Fraction of [0, theta_max] over which a smooth cosine roll-off tapers
-        the spectrum to 0.0 (clamped to [0.0, 1.0]). Default is 0.25.
-
-    Returns
-    -------
-    cdfs : ndarray
-        Array of CDFs of shape (len(s_grid) - 1, N) evaluated on x_grid.
-    x_grid : ndarray
-        Spatial grid matching FFT resolution.
-    """
-    s_grid = np.asarray(s_grid, dtype=float)
-    theta_grid = np.asarray(theta_grid, dtype=float)
-    psi_hat = np.asarray(psi_hat, dtype=complex)
-
-    delta_s = np.diff(s_grid)
-    N = len(theta_grid)
-    d_theta = theta_grid[1] - theta_grid[0]
-
-    # 1. Normalize exponent at theta = 0 so phi(0) = 1
-    psi_c = float(np.real(np.interp(0.0, theta_grid, np.real(psi_hat))))
-
-    # 2. Consistent spatial grid x_grid dual to theta_grid
-    dx = (2.0 * np.pi) / (N * d_theta)
-    x_grid = (np.arange(N) - N // 2) * dx
-
-    # 3. Build smooth window (passband = 1, cosine roll-off to 0, stopband = 0)
-    theta_cutoff = float(np.max(np.abs(theta_grid))) if theta_max is None else float(theta_max)
-    taper_frac = float(np.clip(taper_fraction, 0.0, 1.0))
-    taper_start = (1.0 - taper_frac) * theta_cutoff
-
-    abs_theta = np.abs(theta_grid)
-    window = np.ones(N, dtype=float)
-
-    if taper_frac > 0.0 and theta_cutoff > taper_start:
-        roll_mask = (abs_theta > taper_start) & (abs_theta < theta_cutoff)
-        u = (abs_theta[roll_mask] - taper_start) / (theta_cutoff - taper_start)
-        # Smooth C^1 cosine roll-off from 1.0 down to 0.0
-        window[roll_mask] = 0.5 * (1.0 + np.cos(np.pi * u))
-
-    window[abs_theta >= theta_cutoff] = 0.0
-
-    psi_centered = np.where(window > 0.0, psi_hat - psi_c, 0.0 + 0.0j)
-    cdfs = np.zeros((len(delta_s), N), dtype=float)
-
-    # 4. Invert tapered characteristic function for each step delta_s_i
-    for i, ds in enumerate(delta_s):
-        phi_tilted = np.where(window > 0.0, window * np.exp(ds * psi_centered), 0.0 + 0.0j)
-
-        phi_shifted = fft.ifftshift(phi_tilted)
-        p_tilde_shifted = fft.ifft(phi_shifted) * (N * d_theta / (2.0 * np.pi))
-        p_tilde = np.real(fft.fftshift(p_tilde_shifted))
-
-        p_clean = np.maximum(p_tilde, 0.0)
-        if c != 0.0:
-            p_clean = p_clean * np.exp(-c * x_grid)
-
-        pdf_norm = np.trapz(p_clean, dx=dx)
-        if pdf_norm > 0.0:
-            pdf = p_clean / pdf_norm
-        else:
-            raise ValueError(
-                f"PDF integration yielded 0 at step {i} (delta_s={ds}). Ensure theta_grid covers enough decay."
-            )
-
-        cdf = np.cumsum(pdf) * dx
-        cdfs[i, :] = np.clip(cdf, 0.0, 1.0)
-
-    return cdfs, x_grid
 
 # =====================================================================
 # MODULE 4: Levy Path Sampler (Inverse Transform Method) - Irregular Grid
@@ -272,36 +186,89 @@ def sample_levy_process(cdfs, x_grid, s_grid, N_paths=1):
 # MODULE 5: Compute the generalized Inverse Lamperti Transform for stochastic self similar process X(t)
 # with Levi process L(s). Assume Λ=[1,∞) and T=[1,∞) and use Grahovac's Lemma 2.1, Lemma 4.1, and Theorem 4.2.
 # =====================================================================
-def compute_L_multifractal_dilation(X, t_grid, L, s_grid):
+# =====================================================================
+# MODULE 5: Compute the generalized Inverse Lamperti Transform in log-space
+# for stochastic self-similar process X(t) with Lévy process L(s).
+# Lambda = [1, inf) and T = [1, inf).
+# =====================================================================
+def compute_L_multifractal_dilation(
+    X,
+    t_grid,
+    L,
+    s_grid,
+    max_exp_arg=700.0,
+):
     """
-    Computes the stationary process Y(s) = e^{L(s)} * X(e^s)
-    for the dilation case: Lambda = [1, inf) and T = [1, inf).
+    Computes the generalized Lamperti / dilation transform in log-space:
+        log |Y(s)| = L(s) + log |X(e^s)|,   sign(Y(s)) = sign(X(e^s))
+
+    Parameters
+    ----------
+    X : ndarray
+        Input process trajectories of shape (N_X, K_times).
+    t_grid : array-like
+        Time grid with entries >= 1.0.
+    L : ndarray
+        Simulated Lévy trajectories of shape (N_L, K_times) or (K_times,).
+    s_grid : array-like
+        Log-time grid s = log(t) with entries >= 0.0.
+    return_linear : bool, default=False
+        If True, also returns a safe linear reconstruction Y_lin where
+        log_abs_Y is clipped to [-max_exp_arg, max_exp_arg] to avoid
+        inf/NaN overflow in downstream plots/moments.
+    max_exp_arg : float, default=700.0
+        Maximum exponent magnitude allowed when reconstructing Y_lin.
+
+    Returns
+    -------
+    log_abs_Y : ndarray of shape (N, K_times)
+        Log-magnitude log |Y(s)| = L(s) + log |X(e^s)| (-inf where X == 0).
+    sign_Y : ndarray of shape (N, K_times)
+        Sign array (-1.0, 0.0, or +1.0) matching X.
+    Y_lin : ndarray of shape (N, K_times), optional
+        Returned only when return_linear=True; overflow-safe linear Y(s).
     """
-    t_grid = np.asarray(t_grid)
-    s_grid = np.asarray(s_grid)
+    t_grid = np.asarray(t_grid, dtype=float)
+    s_grid = np.asarray(s_grid, dtype=float)
 
     if np.any(t_grid < 1.0) or np.any(s_grid < 0.0):
         raise ValueError("Grid points for t must be >= 1.0 and s = log(t) >= 0.0 for Lambda = [1, inf).")
 
-    X = np.asarray(X)
-    L = np.asarray(L)
-    if L.ndim == 1:
-        L = L[None, :]
+    X_arr = np.asarray(X, dtype=float)
+    if X_arr.ndim == 1:
+        X_arr = X_arr[None, :]
 
-    N_X, _ = X.shape
-    N_L, _ = L.shape
+    L_arr = np.asarray(L, dtype=float)
+    if L_arr.ndim == 1:
+        L_arr = L_arr[None, :]
 
-    if N_L == 1:
-        # Broadcast single deterministic scaling trajectory across all X paths
-        exp_L = np.exp(L)
-        Y_process = exp_L * X
+    if X_arr.shape[1] != L_arr.shape[1]:
+        raise ValueError(
+            f"Time dimension mismatch: X has {X_arr.shape[1]} steps, L has {L_arr.shape[1]} steps."
+        )
+
+    if L_arr.shape[0] == 1:
+        X_sub = X_arr
+        L_sub = np.broadcast_to(L_arr, X_sub.shape)
     else:
-        N = min(N_X, N_L)
-        exp_L = np.exp(L[:N, :])
-        Y_process = exp_L * X[:N, :]
+        N = min(X_arr.shape[0], L_arr.shape[0])
+        X_sub = X_arr[:N, :]
+        L_sub = L_arr[:N, :]
 
-    return Y_process
+    abs_X = np.abs(X_sub)
+    sign_Y = np.sign(X_sub)
+    nz = abs_X > 0.0
 
+    log_abs_Y = np.full(X_sub.shape, -np.inf, dtype=float)
+    log_abs_Y[nz] = L_sub[nz] + np.log(abs_X[nz])
+
+    clipped_log_abs = np.where(
+        nz,
+        np.clip(log_abs_Y, -float(max_exp_arg), float(max_exp_arg)),
+        -np.inf,
+    )
+    Y_lin = np.where(nz, sign_Y * np.exp(clipped_log_abs), 0.0)
+    return  Y_lin, log_abs_Y, sign_Y
 
 # =====================================================================
 # MAIN / SYNTHETIC TEST SUITE
@@ -316,7 +283,7 @@ if __name__ == "__main__":
     print("Module 0: Synthetic Data Generation")
     t_grid = np.linspace(1.0, 10.0, 100)
     print("t_grid shape:", t_grid.shape)
-    N_samples = 1000000
+    N_samples = 10000
     use_last = 99
     num_t = len(t_grid)
     times_used = [i for i in range(num_t-use_last, num_t)]
@@ -330,10 +297,14 @@ if __name__ == "__main__":
     alpha = 1.5
 
     # select the synthetic process to generate
-    heavy_tailed = True
+    heavy_tailed = False
     #X_synthetic = gen_brownian(t_grid, S0, mu, sigma, N=N_samples)
     X_synthetic = gen_cauchy(t_grid, S0, gamma, N=N_samples)
     #X_synthetic = gen_alpha_stable(t_grid, S0, alpha, sigma, N=N_samples)
+
+    # plotting
+    logploty = True
+    bounded_mean = False
 
     print("Module 0.1: Estimating optimal theta_grid bounds...")
     grid_struct = estimate_fft_grids_timerange(X_synthetic, t_grid, times_used, 
@@ -366,7 +337,7 @@ if __name__ == "__main__":
 
     print("Module 1: Computing Complex Empirical Mellin Transform...")
     M_hat = np.zeros((len(theta_grid), len(times_used)), dtype=np.complex128)
-    M_hat[freq_mask, :] = compute_cemt(X_synthetic[:, times_used], theta_grid[freq_mask], c=c_shift)
+    M_hat[freq_mask, :] = compute_cemt(X_synthetic[:, times_used], theta_grid[freq_mask], c=c_shift, max_memory_gb=16)
     
     print("Module 2: Extracting scaling exponent psi(c + i*theta)...")
     psi_hat = np.zeros(len(theta_grid), dtype=complex)
@@ -374,14 +345,17 @@ if __name__ == "__main__":
     print("psi_hat shape:", psi_hat.shape)
     
     print("Module 3: Inverting Fourier transform to compute CDF...")
-    cdf, x_grid = compute_increment_cdf_fft(psi_hat, theta_grid, s_grid, c=0.0, theta_max=None, taper_fraction=0.25)
+    x_grid = estimate_x_grid_from_psi(psi_hat, theta_grid, s_grid)
+    cdf, x_grid = compute_increment_cdf_fft_gil_pelaez(psi_hat, theta_grid, s_grid, x_grid=None, c=0.0, theta_max=None, taper_fraction=0.25, 
+                                            two_pass=True, mass_quantiles=(0.005, 0.995), pad_frac=0.15)
     
     print("Module 4: Sampling Levy Process trajectories...")
     L_paths = sample_levy_process(cdf, x_grid, s_grid, N_paths = 1000)
 
     print("Module 5: Computing Stationary Process Y(s)...")
-    Y = compute_L_multifractal_dilation(X_synthetic[:,times_used], t_grid, 
-                                        L_paths, s_grid)
+    Y, logabsY, signY= compute_L_multifractal_dilation(X_synthetic[:,times_used], t_grid, 
+                                                       L_paths, s_grid, 
+                                                       max_exp_arg=700.0)
     
     print("--- PIPELINE EXECUTION COMPLETE ---")
 
@@ -414,7 +388,7 @@ if __name__ == "__main__":
     # 3. Step-Dependent CDFs across s_grid
     for step_idx in range(0, cdf.shape[0], max(1, cdf.shape[0] // 5)):
         axes[1, 0].plot(x_grid, cdf[step_idx, :], label=f"Step {step_idx} ($\\Delta s$={np.diff(s_grid)[step_idx]:.3f})")
-    axes[1, 0].set_xlim([-2.0, 2.0])
+    axes[1, 0].set_xlim([x_grid[0], x_grid[-1]])
     axes[1, 0].set_title("Recovered Increment CDFs $F_{\\Delta L}(x)$")
     axes[1, 0].set_xlabel("$x$")
     axes[1, 0].set_ylabel(r"Probability $P(\Delta L \leq x)$")
@@ -430,23 +404,48 @@ if __name__ == "__main__":
     axes[1, 1].legend(fontsize="small")
     axes[1, 1].grid(True, linestyle="--", alpha=0.5)
 
-    # 5. Stationary Process Y(s) Paths
-    axes[2, 0].plot(s_grid, Y[:20, :].T, alpha=0.5, linewidth=1)
-    axes[2, 0].set_title("Stationary Process $Y(s) = e^{L(s)} X(e^s)$")
+    # 5. Stationary Process |Y(s)| Paths on a log y-axis
+    if logploty:
+        axes[2, 0].plot(s_grid, np.abs(Y[:20, :]).T, alpha=0.5, linewidth=1)
+        axes[2, 0].set_yscale("log")
+        axes[2, 0].set_title("Stationary Process $|Y(s)| = e^{L(s)} |X(e^s)|$")
+        axes[2, 0].set_ylabel("$|Y(s)|$ (log scale)")
+    else:
+        axes[2, 0].plot(s_grid, Y[:20, :].T, alpha=0.5, linewidth=1)
+        axes[2, 0].set_title("Stationary Process $Y(s) = e^{L(s)} X(e^s)$")
+        axes[2, 0].set_xlabel("Log-Time $s$")
+        axes[2, 0].set_ylabel("$Y(s)$")
     axes[2, 0].set_xlabel("Log-Time $s$")
-    axes[2, 0].set_ylabel("$Y(s)$")
     axes[2, 0].grid(True, linestyle="--", alpha=0.5)
 
-    # 6. Stationarity Check: Mean and Standard Deviation of Y(s) over s
-    mean_Y = np.mean(Y, axis=0)
-    std_Y = np.std(Y, axis=0)
-    axes[2, 1].plot(s_grid, mean_Y, 'b-', label="Mean $\\mathbb{E}[Y(s)]$")
-    axes[2, 1].plot(s_grid, std_Y, 'r-', label="Std $\\sigma[Y(s)]$")
-    axes[2, 1].set_title("Stationarity Diagnostic of $Y(s)$ over Time $s$")
-    axes[2, 1].set_xlabel("Log-Time $s$")
-    axes[2, 1].set_ylabel("Value")
-    axes[2, 1].legend(fontsize="small")
-    axes[2, 1].grid(True, linestyle="--", alpha=0.5)
+    # 6. Stationarity Check: Mean and Standard Deviation over s
+    if bounded_mean:
+        if logploty:
+            axes[2, 1].set_yscale("log")
+        mean_Y = np.mean(Y, axis=0)
+        std_Y = np.std(Y, axis=0)
+        axes[2, 1].plot(s_grid, mean_Y, 'b-', label="Mean $\\mathbb{E}[Y(s)]$")
+        axes[2, 1].plot(s_grid, std_Y, 'r-', label="Std $\\sigma[Y(s)]$")
+        axes[2, 1].set_title("Stationarity Diagnostic of $Y(s)$ over Time $s$")
+        axes[2, 1].set_xlabel("Log-Time $s$")
+        axes[2, 1].set_ylabel("Value")
+        axes[2, 1].legend(fontsize="small")
+        axes[2, 1].grid(True, linestyle="--", alpha=0.5)
+
+    if not bounded_mean:
+        # 6. Stationarity Check: Median and IQR (25th–75th percentiles) of log|Y(s)| over s
+        finite_log_Y = np.where(np.isfinite(logabsY), logabsY, np.nan)
+        q25 = np.nanpercentile(finite_log_Y, 25, axis=0)
+        q50 = np.nanpercentile(finite_log_Y, 50, axis=0)
+        q75 = np.nanpercentile(finite_log_Y, 75, axis=0)
+
+        axes[2, 1].plot(s_grid, q50, 'b-', linewidth=2, label="Median $\\log|Y(s)|$")
+        axes[2, 1].fill_between(s_grid, q25, q75, color='b', alpha=0.2, label="IQR (25th–75th)")
+        axes[2, 1].set_title("Stationarity Diagnostic of $\\log|Y(s)|$ (Median & IQR)")
+        axes[2, 1].set_xlabel("Log-Time $s$")
+        axes[2, 1].set_ylabel("$\\log|Y(s)|$")
+        axes[2, 1].legend(fontsize="small")
+        axes[2, 1].grid(True, linestyle="--", alpha=0.5)
 
     plt.tight_layout()
     plt.show()
