@@ -3,14 +3,17 @@ import pkg_resources
 import scipy.interpolate as interpolate
 import matplotlib.pyplot as plt
 
-from classic_processes import  (gen_brownian, gen_gbm, gen_fbm, gen_cir, gen_cauchy, gen_gamma, gen_variance_gamma, gen_alpha_stable,
+from classic_processes import  (gen_brownian, gen_gbm, gen_fbm, gen_cir, 
+                                gen_cauchy, gen_gamma, gen_variance_gamma, gen_alpha_stable,
                                 grahovac_psi_brownian, grahovac_psi_fbm, grahovac_psi_cauchy, grahovac_psi_alpha_stable)
 from estimate_grids import estimate_fft_grids_timerange
-from cdf_integrations import (estimate_x_grid_from_psi,
-                              compute_increment_cdf_fft,
+from cdf_refinements import (compute_increment_cdf_guarded, estimate_x_grid_from_psi)
+from cdf_integrations import (compute_increment_cdf_fft,
                               compute_increment_cdf_fft_gil_pelaez, 
                               compute_increment_cdf_fft_phase_gl, 
                               compute_increment_cdf_fft_tikhonov)
+from regime_guard import is_near_deterministic_exponent, build_deterministic_step_cdfs
+
 
 print(f"NumPy version: {pkg_resources.get_distribution('numpy').version}")
 # =====================================================================
@@ -145,38 +148,34 @@ def sample_levy_process(cdfs, x_grid, s_grid, N_paths=1):
         s_grid (ndarray): The input s_grid of shape (M_steps + 1,).
         L (ndarray): Simulated paths array of shape (N_paths, len(s_grid)).
     """
-    s_grid = np.asarray(s_grid)
+    s_grid = np.asarray(s_grid, dtype=float)
+    x_grid = np.asarray(x_grid, dtype=float)
+    cdfs = np.asarray(cdfs, dtype=float)
     M_steps = len(s_grid) - 1
-    
+
     if cdfs.shape[0] != M_steps:
         raise ValueError(f"Mismatch: cdfs has {cdfs.shape[0]} rows, but s_grid implies {M_steps} steps.")
 
-    # 1. Pre-build an inverse CDF interpolator for EACH time step k
-    inv_cdfs = []
+    # 1. Pre-sanitize each step's CDF (monotonic, bounded in [0, 1], ending at 1.0)
+    cdf_mono = np.empty_like(cdfs)
     for k in range(M_steps):
-        cdf_k = cdfs[k, :]
-        # Ensure CDF is strictly monotonic for interpolation
-        cdf_clean, unique_indices = np.unique(cdf_k, return_index=True)
-        x_clean = x_grid[unique_indices]
-        
-        inv_cdf_k = interpolate.interp1d(
-            cdf_clean, 
-            x_clean, 
-            bounds_error=False, 
-            fill_value=(x_grid[0], x_grid[-1])
-        )
-        inv_cdfs.append(inv_cdf_k)
+        row = np.maximum.accumulate(np.clip(cdfs[k, :], 0.0, 1.0))
+        row[-1] = 1.0
+        cdf_mono[k, :] = row
 
-    # 2. Vectorized sampling across paths using step-specific inverse CDFs
-    L = np.zeros((N_paths, len(s_grid)))
-    
+    # 2. Vectorized sampling across paths via generalized inverse CDF F^{-1}(U)
+    L = np.zeros((N_paths, len(s_grid)), dtype=float)
+    n_x = x_grid.size
+
     for k in range(M_steps):
         # Draw uniform random variables for step k across all paths
-        U_k = np.random.uniform(1e-5, 1 - 1e-5, size=N_paths)
-        
-        # Sample step k increments for all paths using step k's inverse CDF
-        delta_L_k = inv_cdfs[k](U_k)
-        
+        U_k = np.random.uniform(1e-5, 1.0 - 1e-5, size=N_paths)
+
+        # Sample step k increments using the first grid index where CDF >= U_k
+        idx = np.searchsorted(cdf_mono[k, :], U_k, side="left")
+        idx = np.clip(idx, 0, n_x - 1)
+        delta_L_k = x_grid[idx]
+
         # Accumulate path value
         L[:, k + 1] = L[:, k] + delta_L_k
 
@@ -342,8 +341,10 @@ if __name__ == "__main__":
     
     print("Module 3: Inverting Fourier transform to compute CDF...")
     x_grid = estimate_x_grid_from_psi(psi_hat, theta_grid, s_grid)
-    cdf, x_grid = compute_increment_cdf_fft_gil_pelaez(psi_hat, theta_grid, s_grid, x_grid=None, c=0.0, theta_max=None, taper_fraction=0.25, 
-                                            two_pass=True, mass_quantiles=(0.005, 0.995), pad_frac=0.15)
+    cdf, x_grid = compute_increment_cdf_guarded(compute_increment_cdf_fft_gil_pelaez,
+                                                psi_hat, theta_grid, s_grid, x_grid=None, c=0.0, 
+                                                theta_max=None, taper_fraction=0.25,
+                                                two_pass=True, mass_quantiles=(0.005, 0.995), pad_frac=0.15)
     
     print("Module 4: Sampling Levy Process trajectories...")
     L_paths = sample_levy_process(cdf, x_grid, s_grid, N_paths = 1000)

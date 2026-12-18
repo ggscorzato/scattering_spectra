@@ -1,8 +1,9 @@
+# wrapper for all CDF inversion methods to allow for interval refinement
 import numpy as np
 import scipy.fft as fft
 
 # =====================================================================
-# MODULE 3: Fourier Inversion & Exponential Untilted CDF Construction
+# MODULE 3 original: Fourier Inversion & Exponential Untilted CDF Construction
 # =====================================================================
 
 def estimate_x_grid_from_psi(
@@ -50,12 +51,16 @@ def estimate_x_grid_from_psi(
 
     # Spatial half-width scales with step size max_ds (and clamps cleanly)
     half_width = float(np.clip(scale_per_ds * max(max_ds, 1e-3), min_half_width, max_half_width))
-    shift = drift_rate * max_ds
+    center = drift_rate * max_ds
+    if not np.isfinite(center):
+        center = 0.0
 
-    center = float(np.clip(shift, -0.5 * half_width, 0.5 * half_width))
     x_min = center - half_width
     x_max = center + half_width
     x_grid = np.linspace(x_min, x_max, int(n_x))
+
+
+
     print(f"Estimated x_grid: [{x_min:.3f}, {x_max:.3f}] with {n_x} points.")
     return x_grid
 

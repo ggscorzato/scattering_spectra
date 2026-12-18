@@ -6,8 +6,7 @@ Standalone diagnostic test suite to isolate issues in:
 3. Step-by-step increment behavior and `psi_true` vs. `psi_hat` comparison
    on the actual `s_grid` / `theta_grid` from your pipeline.
 
-Adjust the module import name below if your file is named `compute_Y_from_X_3.py`
-or `compute_Y_from_X_2.py`.
+Adjust the module import name below if your file is named `compute_Y_from_X.py`
 """
 
 import numpy as np
@@ -22,11 +21,12 @@ from compute_Y_from_X import (
 )
 from classic_processes import gen_cauchy, grahovac_psi_cauchy
 from estimate_grids import estimate_fft_grids_timerange
-from cdf_integrations import (estimate_x_grid_from_psi,
-                              compute_increment_cdf_fft,
+from cdf_refinements import (compute_increment_cdf_guarded, estimate_x_grid_from_psi)
+from cdf_integrations import (compute_increment_cdf_fft,
                               compute_increment_cdf_fft_gil_pelaez, 
                               compute_increment_cdf_fft_phase_gl, 
                               compute_increment_cdf_fft_tikhonov)
+from regime_guard import is_near_deterministic_exponent, build_deterministic_step_cdfs
 
 
 def _cdf_quantile(cdf_row, x_grid, q):
@@ -58,7 +58,8 @@ def test_1_cdf_inversion_known_exponents():
         ("x_grid=None, two_pass=True", None, True),
         ("x_grid=linspace(-2,2), two_pass=True", np.linspace(-2.0, 2.0, 2048), True),
     ]:
-        cdf_g, x_g = compute_increment_cdf_fft_tikhonov(
+        cdf_g, x_g = compute_increment_cdf_guarded(
+            compute_increment_cdf_fft_gil_pelaez,
             psi_gauss,
             theta_grid,
             s_test,
@@ -68,6 +69,7 @@ def test_1_cdf_inversion_known_exponents():
             two_pass=two_pass,
             mass_quantiles=(0.005, 0.995),
             pad_frac=0.05,
+            use_regime_guard=False,
         )
         med_g = _cdf_quantile(cdf_g[0], x_g, 0.5)
         q05_g = _cdf_quantile(cdf_g[0], x_g, 0.05)
@@ -85,7 +87,8 @@ def test_1_cdf_inversion_known_exponents():
 
     # B) Pure shift exponent: E[exp(i * theta * dL)] = exp(ds * (1j * theta)) => dL = ds
     psi_shift = 1j * theta_grid
-    cdf_s, x_s = compute_increment_cdf_fft_tikhonov(
+    cdf_s, x_s = compute_increment_cdf_guarded(
+        compute_increment_cdf_fft_gil_pelaez,
         psi_shift,
         theta_grid,
         s_test,
@@ -95,6 +98,7 @@ def test_1_cdf_inversion_known_exponents():
         two_pass=True,
         mass_quantiles=(0.005, 0.995),
         pad_frac=0.05,
+        use_regime_guard=False,
     )
     med_s = _cdf_quantile(cdf_s[0], x_s, 0.5)
     q05_s = _cdf_quantile(cdf_s[0], x_s, 0.05)
@@ -186,7 +190,8 @@ def test_3_step_increments_and_psi_true_vs_hat():
     x_est = estimate_x_grid_from_psi(psi_hat, theta_grid, s_grid)
 
     def _run_from_psi(psi_vec, tag):
-        cdf_out, x_out = compute_increment_cdf_fft_tikhonov(
+        cdf_out, x_out = compute_increment_cdf_guarded(
+            compute_increment_cdf_fft_gil_pelaez,
             psi_vec,
             theta_grid,
             s_grid,
@@ -264,8 +269,131 @@ def test_3_step_increments_and_psi_true_vs_hat():
     plt.tight_layout()
     plt.show()
 
+def _stationarity_drift_score(log_abs_arr, s_grid):
+    """
+    Returns (slope, span, iqr_ratio) on finite median/IQR trajectories over s_grid.
+    Lower |slope| and lower span indicate better stationarity.
+    """
+    fin = np.where(np.isfinite(log_abs_arr), log_abs_arr, np.nan)
+    q25, q50, q75 = np.nanpercentile(fin, [25, 50, 75], axis=0)
+    iqr = q75 - q25
+
+    valid = np.isfinite(s_grid) & np.isfinite(q50)
+    if np.sum(valid) >= 2 and np.ptp(s_grid[valid]) > 0.0:
+        slope = float(np.polyfit(s_grid[valid], q50[valid], 1)[0])
+    else:
+        slope = np.nan
+
+    span = float(np.nanmax(q50) - np.nanmin(q50)) if np.any(valid) else np.nan
+    iqr_start = float(iqr[np.where(np.isfinite(iqr))[0][0]]) if np.any(np.isfinite(iqr)) else np.nan
+    iqr_end = float(iqr[np.where(np.isfinite(iqr))[0][-1]]) if np.any(np.isfinite(iqr)) else np.nan
+    iqr_ratio = (iqr_end / iqr_start) if (iqr_start and np.isfinite(iqr_start) and iqr_start != 0.0) else np.nan
+    return slope, span, iqr_ratio, q50, q25, q75
+
+
+def test_drift_sign_convention():
+    """
+    Checks which drift_sign in `build_deterministic_step_cdfs` makes
+    log|Y(s)| = L(s) + log|X(e^s)| stationary for Cauchy, comparing against
+    the analytical ground truth L_exact = -s_grid and raw log|X(e^s)|.
+    """
+    print("\n=== TEST: Drift Sign Convention Check (Cauchy) ===")
+    np.random.seed(42)
+    t_full = np.linspace(1.0, 10.0, 100)
+    use_last = 99
+    times_used = list(range(len(t_full) - use_last, len(t_full)))
+    c_shift = 1.0
+    gamma = 1.0
+
+    X_syn = gen_cauchy(t_full, 0.0, gamma, N=10000)
+    grid_struct = estimate_fft_grids_timerange(
+        X_syn, t_full, times_used, N_fft=2048, is_heavy_tailed=False, snr_mult=30, theta_max=1.0
+    )
+    theta_grid = grid_struct["theta_grid"]
+    theta_max = grid_struct["theta_max"]
+    freq_mask = np.abs(theta_grid) <= theta_max
+    t_grid = t_full[times_used]
+    s_grid = grid_struct["s_grid"][times_used]
+    noise_floor = grid_struct["noise_floor"]
+
+    M_hat = np.zeros((len(theta_grid), len(times_used)), dtype=np.complex128)
+    M_hat[freq_mask, :] = compute_cemt(
+        X_syn[:, times_used], theta_grid[freq_mask], c=c_shift, max_memory_gb=16
+    )
+    psi_hat = np.zeros(len(theta_grid), dtype=complex)
+    psi_hat[freq_mask] = extract_psi(
+        M_hat[freq_mask, :], t_grid, c=c_shift, noise_floor=noise_floor, snr_mult=2.0
+    )
+
+    is_det, guard_info = is_near_deterministic_exponent(
+        psi_hat, theta_grid, s_grid, mask=freq_mask
+    )
+    print(f"Regime guard: is_det={is_det}, info={guard_info}")
+
+    X_used = X_syn[:, times_used]
+    abs_X = np.abs(X_used)
+    log_abs_X = np.where(abs_X > 0.0, np.log(np.where(abs_X > 0.0, abs_X, 1.0)), np.nan)
+    raw_slope, raw_span, raw_iqr_ratio, raw_q50, _, _ = _stationarity_drift_score(log_abs_X, s_grid)
+    print(f"[raw log|X|]  slope={raw_slope:+.4f}, span={raw_span:.4f}, iqr_end/start={raw_iqr_ratio:.3f}")
+
+    # Ground truth reference: L_exact = -s_grid
+    L_exact = np.broadcast_to(-s_grid[None, :], (1000, s_grid.size))
+    _, logabsY_exact, _ = compute_L_multifractal_dilation(
+        X_used, t_grid, L_exact, s_grid, max_exp_arg=700.0
+    )
+    ex_slope, ex_span, ex_iqr_ratio, ex_q50, _, _ = _stationarity_drift_score(logabsY_exact, s_grid)
+    print(f"[L=-s exact]  slope={ex_slope:+.4f}, span={ex_span:.4f}, iqr_end/start={ex_iqr_ratio:.3f}")
+
+    candidates = []
+    curves = {}
+    for sign in (-1.0, +1.0):
+        cdf_det, x_det, dL_det = build_deterministic_step_cdfs(
+            s_grid, guard_info["slope_0"], drift_sign=sign, n_x=2048
+        )
+        L_det = sample_levy_process(cdf_det, x_det, s_grid, N_paths=1000)
+        dL_sim = np.diff(L_det, axis=1)
+        print(
+            f"[sign={sign:+.0f} check] L_span={L_det[0, -1] - L_det[0, 0]:+.3f}, "
+            f"sum_dL_sim={np.sum(dL_sim[0]):+.3f}, "
+            f"max_dL_diff={np.max(np.abs(dL_sim - dL_det[None, :])):.6f}"
+        )
+        _, logabsY_det, _ = compute_L_multifractal_dilation(
+            X_used, t_grid, L_det, s_grid, max_exp_arg=700.0
+        )
+        slope, span, iqr_ratio, q50, q25, q75 = _stationarity_drift_score(logabsY_det, s_grid)
+        err_vs_exact = float(np.nanmedian(np.abs(q50 - ex_q50)))
+        candidates.append((abs(slope), sign, slope, span, iqr_ratio, err_vs_exact, float(L_det[0, -1])))
+        curves[sign] = (q50, q25, q75)
+        print(
+            f"[sign={sign:+.0f}]      slope={slope:+.4f}, span={span:.4f}, "
+            f"iqr_end/start={iqr_ratio:.3f}, med_err_vs_exact={err_vs_exact:.4f}, "
+            f"L_end={L_det[0, -1]:+.3f}, sum_dL={np.sum(dL_det):+.3f}, "
+            f"target_dL={-(s_grid[-1] - s_grid[0]):+.3f}"
+        )
+
+    candidates.sort(key=lambda r: r[0])
+    best_sign = candidates[0][1]
+    print(f"--> Best drift_sign for stationarity: {best_sign:+.0f}")
+
+    # Quick visual check
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    ax.plot(s_grid, raw_q50, "k:", linewidth=1.8, label="Median $\\log|X(e^s)|$")
+    ax.plot(s_grid, ex_q50, "g--", linewidth=2.0, label="Median $\\log|Y|$ ($L=-s$)")
+    for sign, color, style in [(-1.0, "b", "-"), (+1.0, "r", "-.")]:
+        q50, q25, q75 = curves[sign]
+        ax.plot(s_grid, q50, color=color, linestyle=style, linewidth=1.8, label=f"Median $\\log|Y|$ (sign={sign:+.0f})")
+        ax.fill_between(s_grid, q25, q75, color=color, alpha=0.10)
+    ax.set_title("Drift Sign Check on Cauchy $\\log|Y(s)|$")
+    ax.set_xlabel("Log-Time $s$")
+    ax.set_ylabel("Median $\\log|Y(s)|$")
+    ax.legend(fontsize="small")
+    ax.grid(True, linestyle="--", alpha=0.5)
+    plt.tight_layout()
+    plt.show()
+
 
 if __name__ == "__main__":
     test_1_cdf_inversion_known_exponents()
     test_2_sampler_isolation_known_cdf()
     test_3_step_increments_and_psi_true_vs_hat()
+    test_drift_sign_convention()
