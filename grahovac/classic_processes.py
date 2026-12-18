@@ -1,8 +1,5 @@
-from networkx import sigma
 import numpy as np
 import matplotlib.pyplot as plt
-from sympy import arg
-
 
 def _prepare_inputs(theta_grid, t_grid, dtype=float):
     """
@@ -276,6 +273,228 @@ def char_exp_alpha_stable(theta_grid, t_grid, S0, alpha, sigma):
 def grahovac_psi_alpha_stable(theta_grid, alpha, sigma):
     return 1j * theta_grid/alpha
 
+# ==============================================
+# multi-fractal examples
+# ==============================================
+# =====================================================================
+# 10: L-Multifractal Brownian Analog on t in [1, inf)
+# =====================================================================
+def _gen_stationary_ou_log_grid(s_grid, lam, y0_std=1.0, N=1):
+    """
+    Simulates a stationary Ornstein-Uhlenbeck process Y(s) on s_grid = log(t)
+    with covariance Cov(Y(s1), Y(s2)) = y0_std^2 * exp(-lam * |s1 - s2|).
+    """
+    s_grid = np.asarray(s_grid, dtype=float).ravel()
+    N_s = s_grid.size
+    Y = np.zeros((N, N_s), dtype=float)
+    if N_s == 0:
+        return Y
+
+    # Stationary initial draw at s_grid[0]
+    Y[:, 0] = np.random.normal(0.0, y0_std, size=N)
+    if N_s == 1:
+        return Y
+
+    ds = np.diff(s_grid)
+    if np.any(ds < 0.0):
+        raise ValueError("s_grid must be non-decreasing.")
+
+    decay = np.exp(-lam * ds)
+    cond_std = y0_std * np.sqrt(np.maximum(0.0, 1.0 - decay ** 2))
+    Z = np.random.normal(size=(N, N_s - 1))
+    for k in range(N_s - 1):
+        Y[:, k + 1] = decay[k] * Y[:, k] + cond_std[k] * Z[:, k]
+    return Y
+
+
+def grahovac_psi_l_multifractal_bm(theta_grid, mu_L=-0.06125, sigma_L=0.35):
+    """
+    Analytical scaling exponent Psi(theta) = i * mu_L * theta - 0.5 * sigma_L^2 * theta^2
+    for the L-multifractal Brownian analog (non-zero real decay for sigma_L > 0).
+    """
+    theta = np.asarray(theta_grid, dtype=float)
+    # opposite sign of imaginary part to match CEMT on log|X| = log|Y| - L
+    return -1j * mu_L * theta - 0.5 * (sigma_L ** 2) * (theta ** 2)
+
+
+def gen_l_multifractal_bm_dilation(
+    t_grid,
+    sigma_L=0.35,
+    mu_L=None,
+    ou_lambda=0.5,
+    y0_std=1.0,
+    N=1,
+    return_components=False,
+):
+    """
+    Dilation-domain (t >= 1, s = log(t) >= 0) analog of Grahovac's L-multifractal
+    Brownian construction:
+      - Y(s): stationary OU process on s = log(t) (known analytically in law)
+      - L(s): Brownian motion with drift mu_L and diffusion sigma_L (Re(Psi) != 0)
+      - X(t): reconstructed via log|X(t)| = log|Y(s)| - L(s) so that
+              log|Y(s)| = L(s) + log|X(e^s)| under your inverse Lamperti transform.
+    """
+    t_grid = np.asarray(t_grid, dtype=float).ravel()
+    if np.any(t_grid < 1.0):
+        raise ValueError("t_grid must satisfy t >= 1.0 for the dilation domain.")
+
+    s_grid = np.log(t_grid)
+    N_s = s_grid.size
+
+    # Default drift mirrors the paper's quadratic-tilt structure while keeping
+    # Re(Psi) = -0.5 * sigma_L^2 * theta^2 active for Fourier inversion tests.
+    if mu_L is None:
+        mu_L = -0.5 * (sigma_L ** 2)
+
+    # 1. Stationary OU target Y(s)
+    Y = _gen_stationary_ou_log_grid(s_grid, lam=max(ou_lambda, 1e-6), y0_std=y0_std, N=N)
+
+    # 2. Scaling Levy process L(s) starting at 0
+    L = np.zeros((N, N_s), dtype=float)
+    if N_s > 1:
+        ds = np.diff(s_grid)
+        dL = mu_L * ds[None, :] + sigma_L * np.sqrt(ds)[None, :] * np.random.normal(
+            size=(N, N_s - 1)
+        )
+        L[:, 1:] = np.cumsum(dL, axis=1)
+
+    # 3. Planted multifractal process X(t) with known Y(s)
+    sign_Y = np.where(Y >= 0.0, 1.0, -1.0)
+    log_abs_X = np.log(np.maximum(np.abs(Y), 1e-12)) - L
+    X = sign_Y * np.exp(np.clip(log_abs_X, -700.0, 700.0))
+
+    X_out = np.squeeze(X)
+    if not return_components:
+        return X_out
+    return X_out, Y, L
+
+# =====================================================================
+# 11: Planted-Pair L-Multifractals (Grahovac Theorem 4.1 / 4.2 Benchmark)
+# =====================================================================
+def _sample_levy_increments(ds, driver, params, N):
+    """
+    Samples independent increments dL_k of shape (N, len(ds)) for supported
+    non-trivial characteristic exponents Psi(theta):
+      - 'variance_gamma': params = {'theta1': ..., 'sigma': ..., 'nu': ...}
+      - 'merton_jd':      params = {'mu': ..., 'sigma': ..., 'lam': ..., 'jump_mu': ..., 'jump_std': ...}
+      - 'gamma':          params = {'shape_rate': ..., 'scale': ...}
+    """
+    ds = np.asarray(ds, dtype=float).ravel()
+    M = ds.size
+    if M == 0:
+        return np.zeros((N, 0), dtype=float)
+
+    if driver == "variance_gamma":
+        theta1 = float(params.get("theta1", -0.1))
+        sigma = float(params.get("sigma", 0.25))
+        nu = float(params.get("nu", 0.3))
+        dG = np.random.gamma(shape=ds[None, :] / nu, scale=nu, size=(N, M))
+        Z = np.random.normal(size=(N, M))
+        return theta1 * dG + sigma * np.sqrt(dG) * Z
+
+    if driver == "merton_jd":
+        mu = float(params.get("mu", -0.05))
+        sigma = float(params.get("sigma", 0.2))
+        lam = float(params.get("lam", 1.5))
+        jump_mu = float(params.get("jump_mu", -0.1))
+        jump_std = float(params.get("jump_std", 0.25))
+        dW = mu * ds[None, :] + sigma * np.sqrt(ds)[None, :] * np.random.normal(size=(N, M))
+        counts = np.random.poisson(lam * ds[None, :], size=(N, M))
+        # Vectorized compound normal jumps
+        max_k = int(np.max(counts)) if counts.size else 0
+        jumps = np.zeros((N, M), dtype=float)
+        if max_k > 0:
+            draws = np.random.normal(jump_mu, jump_std, size=(N, M, max_k))
+            mask = np.arange(max_k)[None, None, :] < counts[:, :, None]
+            jumps = np.sum(draws * mask, axis=2)
+        return dW + jumps
+
+    if driver == "gamma":
+        rate = float(params.get("rate", 1.0))
+        scale = float(params.get("scale", 0.2))
+        return np.random.gamma(shape=rate * ds[None, :], scale=scale, size=(N, M))
+
+    raise ValueError(f"Unsupported Lévy driver: {driver}")
+
+
+def grahovac_psi_planted_pair(theta_grid, driver="variance_gamma", params=None):
+    """
+    Analytical characteristic exponent Psi(theta) = log E[exp(i * theta * L(1))]
+    for the planted Lévy driver.
+    """
+    theta = np.asarray(theta_grid, dtype=float)
+    cfg = params or {}
+    if driver == "variance_gamma":
+        theta1 = float(cfg.get("theta1", -0.1))
+        sigma = float(cfg.get("sigma", 0.25))
+        nu = float(cfg.get("nu", 0.3))
+        arg = 1.0 - 1j * theta * theta1 * nu + 0.5 * (sigma ** 2) * (theta ** 2) * nu
+        psi = -(1.0 / nu) * np.log(arg)
+
+    if driver == "merton_jd":
+        mu = float(cfg.get("mu", -0.05))
+        sigma = float(cfg.get("sigma", 0.2))
+        lam = float(cfg.get("lam", 1.5))
+        jump_mu = float(cfg.get("jump_mu", -0.1))
+        jump_std = float(cfg.get("jump_std", 0.25))
+        jump_cf = np.exp(1j * theta * jump_mu - 0.5 * (jump_std ** 2) * (theta ** 2))
+        psi = 1j * theta * mu - 0.5 * (sigma ** 2) * (theta ** 2) + lam * (jump_cf - 1.0)
+
+    if driver == "gamma":
+        rate = float(cfg.get("rate", 1.0))
+        scale = float(cfg.get("scale", 0.2))
+        psi = -rate * np.log(1.0 - 1j * theta * scale)
+
+    if driver in ["variance_gamma", "merton_jd", "gamma"]:
+        return np.conj(psi)
+    else:
+        raise ValueError(f"Unsupported Lévy driver: {driver}")
+
+
+def gen_planted_pair_l_multifractal(
+    t_grid,
+    driver="variance_gamma",
+    driver_params=None,
+    y_generator=None,
+    N=1,
+    return_components=True,
+):
+    """
+    Constructs a planted-pair multifractal benchmark on t >= 1 with known
+    stationary target Y(s), known scaling exponent Psi(theta), and synthetic
+    L(s) so you can validate Fourier inversion + Lamperti recovery in law.
+    """
+    t_grid = np.asarray(t_grid, dtype=float).ravel()
+    if np.any(t_grid < 1.0):
+        raise ValueError("t_grid must satisfy t >= 1.0.")
+
+    s_grid = np.log(t_grid)
+    N_s = s_grid.size
+    params = dict(driver_params or {})
+
+    if y_generator is None:
+        Y = _gen_stationary_ou_log_grid(s_grid, lam=0.5, y0_std=1.0, N=N)
+    else:
+        Y = np.asarray(y_generator(s_grid, N), dtype=float)
+        if Y.ndim == 1:
+            Y = np.broadcast_to(Y[None, :], (N, N_s)).copy()
+
+    L = np.zeros((N, N_s), dtype=float)
+    if N_s > 1:
+        ds = np.diff(s_grid)
+        dL = _sample_levy_increments(ds, driver=driver, params=params, N=N)
+        L[:, 1:] = np.cumsum(dL, axis=1)
+
+    sign_Y = np.where(Y >= 0.0, 1.0, -1.0)
+    log_abs_X = np.log(np.maximum(np.abs(Y), 1e-12)) - L
+    X = sign_Y * np.exp(np.clip(log_abs_X, -700.0, 700.0))
+
+    psi_true = lambda th: grahovac_psi_planted_pair(th, driver=driver, params=params)
+    if not return_components:
+        return np.squeeze(X)
+    return np.squeeze(X), Y, L, psi_true
+
+ 
 # =====================================================================
 # Execution and Visualization Block
 # =====================================================================

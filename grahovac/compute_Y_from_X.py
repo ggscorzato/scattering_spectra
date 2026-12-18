@@ -1,11 +1,12 @@
 import numpy as np
-import pkg_resources
 import scipy.interpolate as interpolate
 import matplotlib.pyplot as plt
 
 from classic_processes import  (gen_brownian, gen_gbm, gen_fbm, gen_cir, 
                                 gen_cauchy, gen_gamma, gen_variance_gamma, gen_alpha_stable,
-                                grahovac_psi_brownian, grahovac_psi_fbm, grahovac_psi_cauchy, grahovac_psi_alpha_stable)
+                                gen_l_multifractal_bm_dilation, gen_planted_pair_l_multifractal,
+                                grahovac_psi_brownian, grahovac_psi_fbm, grahovac_psi_cauchy, grahovac_psi_alpha_stable,
+                                grahovac_psi_l_multifractal_bm, grahovac_psi_planted_pair)
 from estimate_grids import estimate_fft_grids_timerange
 from cdf_refinements import (compute_increment_cdf_guarded, estimate_x_grid_from_psi)
 from cdf_integrations import (compute_increment_cdf_fft,
@@ -15,7 +16,6 @@ from cdf_integrations import (compute_increment_cdf_fft,
 from regime_guard import is_near_deterministic_exponent, build_deterministic_step_cdfs
 
 
-print(f"NumPy version: {pkg_resources.get_distribution('numpy').version}")
 # =====================================================================
 # MODULE 1: Complex Empirical Mellin Transform (CEMT)
 # =====================================================================
@@ -290,12 +290,16 @@ if __name__ == "__main__":
     gamma = 1.0
     sigma = 1.0
     alpha = 1.5
+    sigma_L = 0.35
+    mu_L = -0.5 * (sigma_L ** 2)
 
     # select the synthetic process to generate
-    heavy_tailed = False
+    heavy_tailed = True
     #X_synthetic = gen_brownian(t_grid, S0, mu, sigma, N=N_samples)
-    X_synthetic = gen_cauchy(t_grid, S0, gamma, N=N_samples)
+    #X_synthetic = gen_cauchy(t_grid, S0, gamma, N=N_samples)
     #X_synthetic = gen_alpha_stable(t_grid, S0, alpha, sigma, N=N_samples)
+    #X_synthetic = gen_l_multifractal_bm_dilation(t_grid, mu_L=mu_L, sigma_L=sigma_L, N=N_samples)
+    X_synthetic = gen_planted_pair_l_multifractal(t_grid, N=N_samples,return_components=False)
 
     # plotting
     logploty = True
@@ -327,9 +331,11 @@ if __name__ == "__main__":
     print("Module 0.2: Analytical psi(theta)")
     psi_true = np.zeros_like(theta_grid, dtype=complex)
     #psi_true[freq_mask] = grahovac_psi_brownian(theta_grid[freq_mask], sigma)
-    psi_true[freq_mask] = grahovac_psi_cauchy(theta_grid[freq_mask], gamma)
+    #psi_true[freq_mask] = grahovac_psi_cauchy(theta_grid[freq_mask], gamma)
     #psi_true[freq_mask] = grahovac_psi_alpha_stable(theta_grid[freq_mask], alpha, sigma)
-
+    #psi_true[freq_mask] = grahovac_psi_l_multifractal_bm(theta_grid[freq_mask], mu_L=mu_L, sigma_L=sigma_L)
+    psi_true[freq_mask] = grahovac_psi_planted_pair(theta_grid[freq_mask])
+                                                         
     print("Module 1: Computing Complex Empirical Mellin Transform...")
     M_hat = np.zeros((len(theta_grid), len(times_used)), dtype=np.complex128)
     M_hat[freq_mask, :] = compute_cemt(X_synthetic[:, times_used], theta_grid[freq_mask], c=c_shift, max_memory_gb=16)
@@ -340,7 +346,6 @@ if __name__ == "__main__":
     print("psi_hat shape:", psi_hat.shape)
     
     print("Module 3: Inverting Fourier transform to compute CDF...")
-    x_grid = estimate_x_grid_from_psi(psi_hat, theta_grid, s_grid)
     cdf, x_grid = compute_increment_cdf_guarded(compute_increment_cdf_fft_gil_pelaez,
                                                 psi_hat, theta_grid, s_grid, x_grid=None, c=0.0, 
                                                 theta_max=None, taper_fraction=0.25,
