@@ -3,13 +3,16 @@
 # -----------------------------------------------------------------
 import numpy as np
 import matplotlib.pyplot as plt
-from compute_Y_from_X import (compute_increment_cdf_fft, 
-                              compute_L_multifractal_dilation, 
+from compute_Y_from_X import (compute_L_multifractal_dilation, 
                               sample_levy_process, 
                               estimate_fft_grids_timerange,
                               compute_cemt,
                               extract_psi,
                               estimate_x_grid_from_psi)
+from cdf_integrations import (compute_increment_cdf_fft,
+                              compute_increment_cdf_fft_gil_pelaez,
+                              compute_increment_cdf_fft_phase_gl,
+                              compute_increment_cdf_fft_tikhonov)
 from classic_processes import grahovac_psi_cauchy, gen_cauchy
 
 if __name__ == "__main__":

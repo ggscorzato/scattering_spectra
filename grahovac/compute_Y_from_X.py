@@ -6,11 +6,11 @@ import matplotlib.pyplot as plt
 from classic_processes import  (gen_brownian, gen_gbm, gen_fbm, gen_cir, gen_cauchy, gen_gamma, gen_variance_gamma, gen_alpha_stable,
                                 grahovac_psi_brownian, grahovac_psi_fbm, grahovac_psi_cauchy, grahovac_psi_alpha_stable)
 from estimate_grids import estimate_fft_grids_timerange
-from cdf_alternative_integrations import (estimate_x_grid_from_psi,
-                                          compute_increment_cdf_fft,
-                                          compute_increment_cdf_fft_gil_pelaez, 
-                                          compute_increment_cdf_fft_phase_gl, 
-                                          compute_increment_cdf_fft_tikhonov)
+from cdf_integrations import (estimate_x_grid_from_psi,
+                              compute_increment_cdf_fft,
+                              compute_increment_cdf_fft_gil_pelaez, 
+                              compute_increment_cdf_fft_phase_gl, 
+                              compute_increment_cdf_fft_tikhonov)
 
 print(f"NumPy version: {pkg_resources.get_distribution('numpy').version}")
 # =====================================================================
@@ -186,11 +186,7 @@ def sample_levy_process(cdfs, x_grid, s_grid, N_paths=1):
 # MODULE 5: Compute the generalized Inverse Lamperti Transform for stochastic self similar process X(t)
 # with Levi process L(s). Assume Λ=[1,∞) and T=[1,∞) and use Grahovac's Lemma 2.1, Lemma 4.1, and Theorem 4.2.
 # =====================================================================
-# =====================================================================
-# MODULE 5: Compute the generalized Inverse Lamperti Transform in log-space
-# for stochastic self-similar process X(t) with Lévy process L(s).
-# Lambda = [1, inf) and T = [1, inf).
-# =====================================================================
+
 def compute_L_multifractal_dilation(
     X,
     t_grid,

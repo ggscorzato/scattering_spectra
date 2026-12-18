@@ -22,11 +22,11 @@ from compute_Y_from_X import (
 )
 from classic_processes import gen_cauchy, grahovac_psi_cauchy
 from estimate_grids import estimate_fft_grids_timerange
-from cdf_alternative_integrations import (estimate_x_grid_from_psi,
-                                          compute_increment_cdf_fft,
-                                          compute_increment_cdf_fft_gil_pelaez, 
-                                          compute_increment_cdf_fft_phase_gl, 
-                                          compute_increment_cdf_fft_tikhonov)
+from cdf_integrations import (estimate_x_grid_from_psi,
+                              compute_increment_cdf_fft,
+                              compute_increment_cdf_fft_gil_pelaez, 
+                              compute_increment_cdf_fft_phase_gl, 
+                              compute_increment_cdf_fft_tikhonov)
 
 
 def _cdf_quantile(cdf_row, x_grid, q):
@@ -41,7 +41,7 @@ def _cdf_quantile(cdf_row, x_grid, q):
 
 def test_1_cdf_inversion_known_exponents():
     """
-    Tests `compute_increment_cdf_fft` on known analytical characteristic
+    Tests `compute_increment_cdf_fft*` on known analytical characteristic
     exponents using a single step ds = 0.1:
       A) Gaussian increment: psi(theta) = -0.5 * theta^2  =>  dL ~ N(0, 0.1)
       B) Pure deterministic shift: psi(theta) = 1j * theta => dL = 0.1 a.s.
@@ -58,7 +58,7 @@ def test_1_cdf_inversion_known_exponents():
         ("x_grid=None, two_pass=True", None, True),
         ("x_grid=linspace(-2,2), two_pass=True", np.linspace(-2.0, 2.0, 2048), True),
     ]:
-        cdf_g, x_g = compute_increment_cdf_fft_gil_pelaez(
+        cdf_g, x_g = compute_increment_cdf_fft_tikhonov(
             psi_gauss,
             theta_grid,
             s_test,
@@ -85,7 +85,7 @@ def test_1_cdf_inversion_known_exponents():
 
     # B) Pure shift exponent: E[exp(i * theta * dL)] = exp(ds * (1j * theta)) => dL = ds
     psi_shift = 1j * theta_grid
-    cdf_s, x_s = compute_increment_cdf_fft_gil_pelaez(
+    cdf_s, x_s = compute_increment_cdf_fft_tikhonov(
         psi_shift,
         theta_grid,
         s_test,
@@ -186,7 +186,7 @@ def test_3_step_increments_and_psi_true_vs_hat():
     x_est = estimate_x_grid_from_psi(psi_hat, theta_grid, s_grid)
 
     def _run_from_psi(psi_vec, tag):
-        cdf_out, x_out = compute_increment_cdf_fft_gil_pelaez(
+        cdf_out, x_out = compute_increment_cdf_fft_tikhonov(
             psi_vec,
             theta_grid,
             s_grid,
