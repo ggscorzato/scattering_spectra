@@ -33,6 +33,7 @@ def compute_cemt(X, theta_grid, c=1.0, max_memory_gb=8):
         M_hat (ndarray): Complex matrix of shape (N_theta, K_times) representing M(c + i*theta, t).
     """
 
+    # Normalize 1D inputs to (N_paths, K_times) so chunked averaging works uniformly
     X = np.asarray(X)
     if X.ndim == 1:
         X = X[:, None]
@@ -64,6 +65,7 @@ def compute_cemt(X, theta_grid, c=1.0, max_memory_gb=8):
 
         # Only angular phase varies with theta; weights already zero out non-positive X
         phase = np.exp(1j * theta_chunk * log_abs[None, :, :])
+        # Ensemble average over paths yields M_hat(c + i*theta, t)
         M_hat[start:end] = np.mean(weights[None, :, :] * phase, axis=1)
 
     return M_hat
@@ -101,6 +103,7 @@ def extract_psi(M_hat, t_grid, c=1.0, noise_floor=0, snr_mult=2.0):
         # 1. Real part: weighted linear regression of log|M| vs log(t)
         log_t_v = log_t[valid]
         log_mag_v = np.log(np.maximum(mag[valid], 1e-15))
+        # Normalize weights by peak magnitude to keep least-squares conditioning stable
         w_real = mag[valid] / (np.max(mag[valid]) + 1e-15)
         if np.ptp(log_t_v) > 0.0:
             slope_real, _ = np.polyfit(log_t_v, log_mag_v, 1, w=w_real)
@@ -108,6 +111,7 @@ def extract_psi(M_hat, t_grid, c=1.0, noise_floor=0, snr_mult=2.0):
             slope_real = 0.0
 
         # 2. Imaginary part: weighted slope of incremental phase differences vs d_log_t
+        # Conjugate product extracts wrapped step-to-step phase increments safely
         d_phase = np.angle(M_j[1:] * np.conj(M_j[:-1]))
         w_step = mag[1:] * mag[:-1]
         step_valid = (w_step > 0.0) & (np.abs(d_log_t) > 0.0)
@@ -119,10 +123,12 @@ def extract_psi(M_hat, t_grid, c=1.0, noise_floor=0, snr_mult=2.0):
             dp_s = d_phase[step_valid]
             dt_s = d_log_t[step_valid]
             denom = np.sum(w_s * (dt_s ** 2))
+            # Origin-constrained weighted slope estimate for d(phase)/d(log t)
             slope_imag = (np.sum(w_s * dp_s * dt_s) / denom) if denom > 0.0 else 0.0
         else:
             slope_imag = 0.0
 
+        # Note: for X constructed with -L(s), CEMT reflects Im(psi) relative to Psi_L(theta)
         psi_hat[j] = slope_real + 1j * slope_imag
 
     return psi_hat
@@ -153,6 +159,7 @@ def sample_levy_process(cdfs, x_grid, s_grid, N_paths=1):
     cdfs = np.asarray(cdfs, dtype=float)
     M_steps = len(s_grid) - 1
 
+    # Ensure each step in s_grid has a corresponding discretized increment CDF row
     if cdfs.shape[0] != M_steps:
         raise ValueError(f"Mismatch: cdfs has {cdfs.shape[0]} rows, but s_grid implies {M_steps} steps.")
 
@@ -226,9 +233,11 @@ def compute_L_multifractal_dilation(
     t_grid = np.asarray(t_grid, dtype=float)
     s_grid = np.asarray(s_grid, dtype=float)
 
+    # Enforce the dilation-domain support required by Lemma 2.1 / Remark 4.1
     if np.any(t_grid < 1.0) or np.any(s_grid < 0.0):
         raise ValueError("Grid points for t must be >= 1.0 and s = log(t) >= 0.0 for Lambda = [1, inf).")
 
+    # Promote 1D trajectory inputs to 2D (paths, time)
     X_arr = np.asarray(X, dtype=float)
     if X_arr.ndim == 1:
         X_arr = X_arr[None, :]
@@ -242,6 +251,7 @@ def compute_L_multifractal_dilation(
             f"Time dimension mismatch: X has {X_arr.shape[1]} steps, L has {L_arr.shape[1]} steps."
         )
 
+    # Broadcast a single L realization across all X paths, or pair path-by-path up to min N
     if L_arr.shape[0] == 1:
         X_sub = X_arr
         L_sub = np.broadcast_to(L_arr, X_sub.shape)
@@ -250,6 +260,7 @@ def compute_L_multifractal_dilation(
         X_sub = X_arr[:N, :]
         L_sub = L_arr[:N, :]
 
+    # Decompose X into magnitude/sign and apply the inverse Lamperti shift in log space
     abs_X = np.abs(X_sub)
     sign_Y = np.sign(X_sub)
     nz = abs_X > 0.0
@@ -257,6 +268,7 @@ def compute_L_multifractal_dilation(
     log_abs_Y = np.full(X_sub.shape, -np.inf, dtype=float)
     log_abs_Y[nz] = L_sub[nz] + np.log(abs_X[nz])
 
+    # Clip exponent arguments before np.exp to avoid overflow in linear diagnostics
     clipped_log_abs = np.where(
         nz,
         np.clip(log_abs_Y, -float(max_exp_arg), float(max_exp_arg)),
@@ -279,6 +291,7 @@ if __name__ == "__main__":
     t_grid = np.linspace(1.0, 10.0, 100)
     print("t_grid shape:", t_grid.shape)
     N_samples = 10000
+    # Drop the initial t=1.0 index so s_grid starts with positive increments if needed
     use_last = 99
     num_t = len(t_grid)
     times_used = [i for i in range(num_t-use_last, num_t)]
