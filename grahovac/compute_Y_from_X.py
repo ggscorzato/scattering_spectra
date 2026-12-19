@@ -6,7 +6,9 @@ from classic_processes import  (gen_brownian, gen_gbm, gen_fbm, gen_cir,
                                 gen_cauchy, gen_gamma, gen_variance_gamma, gen_alpha_stable,
                                 gen_l_multifractal_bm_dilation, gen_planted_pair_l_multifractal,
                                 grahovac_psi_brownian, grahovac_psi_fbm, grahovac_psi_cauchy, grahovac_psi_alpha_stable,
-                                grahovac_psi_l_multifractal_bm, grahovac_psi_planted_pair)
+                                grahovac_psi_l_multifractal_bm, grahovac_psi_planted_pair,
+                                analytical_Y_brownian, analytical_Y_cauchy, 
+                                analytical_Y_l_multifractal_bm,analytical_Y_planted_pair)
 from estimate_grids import estimate_fft_grids_timerange
 from cdf_refinements import (compute_increment_cdf_guarded, estimate_x_grid_from_psi)
 from cdf_integrations import (compute_increment_cdf_fft,
@@ -283,11 +285,18 @@ def compute_L_multifractal_dilation(
 if __name__ == "__main__":
     np.random.seed(42)
     print("--- STARTING PIPELINE TEST ON SYNTHETIC DATA ---")
-    
+
+    # Choose one of:
+    #   "brownian" | "cauchy" | "alpha_stable" | "l_multifractal_bm" | "planted_pair"
+    process_mode = "cauchy"
+
     # -----------------------------------------------------------------
     # Step 0: Synthetic Data Generation (refer to classic_processes.py)
     # -----------------------------------------------------------------
-    print("Module 0: Synthetic Data Generation")
+    print(f"Module 0: Synthetic Data Generation (mode={process_mode})")
+    # plotting options
+    logploty = True
+
     t_grid = np.linspace(1.0, 10.0, 100)
     print("t_grid shape:", t_grid.shape)
     N_samples = 10000
@@ -297,7 +306,6 @@ if __name__ == "__main__":
     times_used = [i for i in range(num_t-use_last, num_t)]
     c_shift = 1.0  # Real shift parameter for Mellin transform
 
-    # chose process
     S0 = 0.0 # must be 0 for self-similarity
     mu = 0.0 # must be 0 for self-similarity
     gamma = 1.0
@@ -305,23 +313,57 @@ if __name__ == "__main__":
     alpha = 1.5
     sigma_L = 0.35
     mu_L = -0.5 * (sigma_L ** 2)
+    ou_lambda = 0.5
+    y0_std = 1.0
+    planted_driver = "variance_gamma"
+    planted_driver_params = {"theta1": -0.1, "sigma": 0.25, "nu": 0.3}
 
-    # select the synthetic process to generate
-    heavy_tailed = True
-    #X_synthetic = gen_brownian(t_grid, S0, mu, sigma, N=N_samples)
-    #X_synthetic = gen_cauchy(t_grid, S0, gamma, N=N_samples)
-    #X_synthetic = gen_alpha_stable(t_grid, S0, alpha, sigma, N=N_samples)
-    #X_synthetic = gen_l_multifractal_bm_dilation(t_grid, mu_L=mu_L, sigma_L=sigma_L, N=N_samples)
-    X_synthetic = gen_planted_pair_l_multifractal(t_grid, N=N_samples,return_components=False)
+    heavy_tailed = process_mode in {"cauchy", "alpha_stable"}
+    Y_planted = None
 
-    # plotting
-    logploty = True
-    bounded_mean = False
+    if process_mode == "brownian":
+        X_synthetic = gen_brownian(t_grid, S0, mu, sigma, N=N_samples)
+    elif process_mode == "cauchy":
+        X_synthetic = gen_cauchy(t_grid, S0, gamma, N=N_samples)
+    elif process_mode == "alpha_stable":
+        X_synthetic = gen_alpha_stable(t_grid, S0, alpha, sigma, N=N_samples)
+    elif process_mode == "l_multifractal_bm":
+        X_synthetic, Y_planted, _ = gen_l_multifractal_bm_dilation(
+            t_grid,
+            sigma_L=sigma_L,
+            mu_L=mu_L,
+            ou_lambda=ou_lambda,
+            y0_std=y0_std,
+            N=N_samples,
+            return_components=True,
+        )
+    elif process_mode == "planted_pair":
+        X_synthetic, Y_planted, _, _ = gen_planted_pair_l_multifractal(
+            t_grid,
+            driver=planted_driver,
+            driver_params=planted_driver_params,
+            N=N_samples,
+            return_components=True,
+        )
+    else:
+        raise ValueError(f"Unsupported process_mode: {process_mode}")
+
+    # Ensure 2D shape (N_samples, num_t) for downstream slicing
+    X_synthetic = np.atleast_2d(np.asarray(X_synthetic, dtype=float))
+    if Y_planted is not None:
+        Y_planted = np.atleast_2d(np.asarray(Y_planted, dtype=float))
+
 
     print("Module 0.1: Estimating optimal theta_grid bounds...")
-    grid_struct = estimate_fft_grids_timerange(X_synthetic, t_grid, times_used, 
-                                               N_fft=2048, is_heavy_tailed=heavy_tailed, 
-                                               snr_mult=30, theta_max=1.0)
+    grid_struct = estimate_fft_grids_timerange(
+        X_synthetic, 
+        t_grid, 
+        times_used, 
+        N_fft=2048, 
+        is_heavy_tailed=heavy_tailed, 
+        snr_mult=30, 
+        theta_max=1.0
+    )
 
     theta_grid = grid_struct['theta_grid']
     theta_max = grid_struct['theta_max']
@@ -337,41 +379,67 @@ if __name__ == "__main__":
     print("s_grid shape:", s_grid.shape)
     mid_idx = int(np.ceil(len(s_grid) / 2)) - 1
     print("s_grid min, med, max:", s_grid[0], s_grid[mid_idx], s_grid[-1])
-    t_grid = t_grid[times_used]
-    s_grid = s_grid[times_used]
+    t_grid_sub = t_grid[times_used]
+    s_grid_sub = s_grid[times_used]
     noise_floor = grid_struct['noise_floor']
 
     print("Module 0.2: Analytical psi(theta)")
     psi_true = np.zeros_like(theta_grid, dtype=complex)
-    #psi_true[freq_mask] = grahovac_psi_brownian(theta_grid[freq_mask], sigma)
-    #psi_true[freq_mask] = grahovac_psi_cauchy(theta_grid[freq_mask], gamma)
-    #psi_true[freq_mask] = grahovac_psi_alpha_stable(theta_grid[freq_mask], alpha, sigma)
-    #psi_true[freq_mask] = grahovac_psi_l_multifractal_bm(theta_grid[freq_mask], mu_L=mu_L, sigma_L=sigma_L)
-    psi_true[freq_mask] = grahovac_psi_planted_pair(theta_grid[freq_mask])
-                                                         
+    if process_mode == "brownian":
+        psi_true[freq_mask] = grahovac_psi_brownian(theta_grid[freq_mask], sigma)
+    elif process_mode == "cauchy":
+        psi_true[freq_mask] = grahovac_psi_cauchy(theta_grid[freq_mask], gamma)
+    elif process_mode == "alpha_stable":
+        psi_true[freq_mask] = grahovac_psi_alpha_stable(theta_grid[freq_mask], alpha, sigma)
+    elif process_mode == "l_multifractal_bm":
+        psi_true[freq_mask] = grahovac_psi_l_multifractal_bm(
+            theta_grid[freq_mask], mu_L=mu_L, sigma_L=sigma_L
+        )
+    elif process_mode == "planted_pair":
+        psi_true[freq_mask] = grahovac_psi_planted_pair(
+            theta_grid[freq_mask], driver=planted_driver, params=planted_driver_params
+        )
+                                                      
     print("Module 1: Computing Complex Empirical Mellin Transform...")
     M_hat = np.zeros((len(theta_grid), len(times_used)), dtype=np.complex128)
     M_hat[freq_mask, :] = compute_cemt(X_synthetic[:, times_used], theta_grid[freq_mask], c=c_shift, max_memory_gb=16)
     
     print("Module 2: Extracting scaling exponent psi(c + i*theta)...")
     psi_hat = np.zeros(len(theta_grid), dtype=complex)
-    psi_hat[freq_mask] = extract_psi(M_hat[freq_mask, :], t_grid, c=c_shift, noise_floor=noise_floor, snr_mult=2.0)
+    psi_hat[freq_mask] = extract_psi(M_hat[freq_mask, :], t_grid_sub, c=c_shift, noise_floor=noise_floor, snr_mult=2.0)
     print("psi_hat shape:", psi_hat.shape)
     
     print("Module 3: Inverting Fourier transform to compute CDF...")
     cdf, x_grid = compute_increment_cdf_guarded(compute_increment_cdf_fft_gil_pelaez,
-                                                psi_hat, theta_grid, s_grid, x_grid=None, c=0.0, 
+                                                psi_hat, theta_grid, s_grid_sub, x_grid=None, c=0.0, 
                                                 theta_max=None, taper_fraction=0.25,
                                                 two_pass=True, mass_quantiles=(0.005, 0.995), pad_frac=0.15)
     
     print("Module 4: Sampling Levy Process trajectories...")
-    L_paths = sample_levy_process(cdf, x_grid, s_grid, N_paths = 1000)
+    L_paths = sample_levy_process(cdf, x_grid, s_grid_sub, N_paths = 1000)
 
     print("Module 5: Computing Stationary Process Y(s)...")
-    Y, logabsY, signY= compute_L_multifractal_dilation(X_synthetic[:,times_used], t_grid, 
-                                                       L_paths, s_grid, 
+    Y, logabsY, signY= compute_L_multifractal_dilation(X_synthetic[:,times_used], t_grid_sub, 
+                                                       L_paths, s_grid_sub, 
                                                        max_exp_arg=700.0)
-    
+    # Analytical / planted reference Y(s) on times_used
+    if process_mode == "brownian":
+        Y_analytic = analytical_Y_brownian(t_grid_sub, X_synthetic[:, times_used], S0=S0)
+    elif process_mode == "cauchy":
+        Y_analytic = analytical_Y_cauchy(t_grid_sub, X_synthetic[:, times_used], S0=S0)
+    elif process_mode == "l_multifractal_bm":
+        Y_planted_sub = Y_planted[:, times_used] if Y_planted is not None else None
+        Y_analytic = analytical_Y_l_multifractal_bm(
+            t_grid_sub, y0_std=y0_std, N=N_samples, Y_planted=Y_planted_sub
+        )
+    elif process_mode == "planted_pair":
+        Y_planted_sub = Y_planted[:, times_used] if Y_planted is not None else None
+        Y_analytic = analytical_Y_planted_pair(
+            t_grid_sub, y0_std=y0_std, N=N_samples, Y_planted=Y_planted_sub
+        )
+    else:
+        Y_analytic = None
+
     print("--- PIPELINE EXECUTION COMPLETE ---")
 
     # -----------------------------------------------------------------
@@ -383,7 +451,7 @@ if __name__ == "__main__":
     plt.subplots_adjust(hspace=0.35, wspace=0.25)
 
     # 1. Trajectories of Synthetic Input Process X(t)
-    axes[0, 0].plot(t_grid, X_synthetic[:20, times_used].T, alpha=0.5, linewidth=1)
+    axes[0, 0].plot(t_grid_sub, X_synthetic[:20, times_used].T, alpha=0.5, linewidth=1)
     axes[0, 0].set_title("Input Process Trajectories $X(t)$ (First 20 Paths)")
     axes[0, 0].set_xlabel("Time $t$")
     axes[0, 0].set_ylabel("$X(t)$")
@@ -411,8 +479,8 @@ if __name__ == "__main__":
     axes[1, 0].grid(True, linestyle="--", alpha=0.5)
 
     # 4. Sampled Levy Trajectories L(s)
-    axes[1, 1].plot(s_grid, L_paths[:20, :].T, alpha=0.6, linewidth=1)
-    axes[1, 1].plot(s_grid, np.mean(L_paths, axis=0), 'k--', linewidth=2, label="Ensemble Mean")
+    axes[1, 1].plot(s_grid_sub, L_paths[:20, :].T, alpha=0.6, linewidth=1)
+    axes[1, 1].plot(s_grid_sub, np.mean(L_paths, axis=0), 'k--', linewidth=2, label="Ensemble Mean")
     axes[1, 1].set_title("Sampled Lévy Paths $L(s)$ (First 20 Paths)")
     axes[1, 1].set_xlabel("Log-Time $s = \\log(t)$")
     axes[1, 1].set_ylabel("$L(s)$")
@@ -421,46 +489,49 @@ if __name__ == "__main__":
 
     # 5. Stationary Process |Y(s)| Paths on a log y-axis
     if logploty:
-        axes[2, 0].plot(s_grid, np.abs(Y[:20, :]).T, alpha=0.5, linewidth=1)
+        axes[2, 0].plot(s_grid_sub, np.abs(Y[:20, :]).T, alpha=0.5, linewidth=1)
         axes[2, 0].set_yscale("log")
         axes[2, 0].set_title("Stationary Process $|Y(s)| = e^{L(s)} |X(e^s)|$")
         axes[2, 0].set_ylabel("$|Y(s)|$ (log scale)")
     else:
-        axes[2, 0].plot(s_grid, Y[:20, :].T, alpha=0.5, linewidth=1)
+        axes[2, 0].plot(s_grid_sub, Y[:20, :].T, alpha=0.5, linewidth=1)
         axes[2, 0].set_title("Stationary Process $Y(s) = e^{L(s)} X(e^s)$")
         axes[2, 0].set_xlabel("Log-Time $s$")
         axes[2, 0].set_ylabel("$Y(s)$")
     axes[2, 0].set_xlabel("Log-Time $s$")
     axes[2, 0].grid(True, linestyle="--", alpha=0.5)
 
-    # 6. Stationarity Check: Mean and Standard Deviation over s
-    if bounded_mean:
-        if logploty:
-            axes[2, 1].set_yscale("log")
-        mean_Y = np.mean(Y, axis=0)
-        std_Y = np.std(Y, axis=0)
-        axes[2, 1].plot(s_grid, mean_Y, 'b-', label="Mean $\\mathbb{E}[Y(s)]$")
-        axes[2, 1].plot(s_grid, std_Y, 'r-', label="Std $\\sigma[Y(s)]$")
-        axes[2, 1].set_title("Stationarity Diagnostic of $Y(s)$ over Time $s$")
-        axes[2, 1].set_xlabel("Log-Time $s$")
-        axes[2, 1].set_ylabel("Value")
-        axes[2, 1].legend(fontsize="small")
-        axes[2, 1].grid(True, linestyle="--", alpha=0.5)
+    # 6. Stationarity Check: Median and IQR of log|Y(s)| vs Analytical Reference
+    finite_log_Y = np.where(np.isfinite(logabsY), logabsY, np.nan)
+    q25 = np.nanpercentile(finite_log_Y, 25, axis=0)
+    q50 = np.nanpercentile(finite_log_Y, 50, axis=0)
+    q75 = np.nanpercentile(finite_log_Y, 75, axis=0)
 
-    if not bounded_mean:
-        # 6. Stationarity Check: Median and IQR (25th–75th percentiles) of log|Y(s)| over s
-        finite_log_Y = np.where(np.isfinite(logabsY), logabsY, np.nan)
-        q25 = np.nanpercentile(finite_log_Y, 25, axis=0)
-        q50 = np.nanpercentile(finite_log_Y, 50, axis=0)
-        q75 = np.nanpercentile(finite_log_Y, 75, axis=0)
+    axes[2, 1].plot(s_grid_sub, q50, "b-", linewidth=2, label="Computed Median $\\log|Y(s)|$")
+    axes[2, 1].fill_between(s_grid_sub, q25, q75, color="b", alpha=0.2, label="Computed IQR (25th–75th)")
 
-        axes[2, 1].plot(s_grid, q50, 'b-', linewidth=2, label="Median $\\log|Y(s)|$")
-        axes[2, 1].fill_between(s_grid, q25, q75, color='b', alpha=0.2, label="IQR (25th–75th)")
-        axes[2, 1].set_title("Stationarity Diagnostic of $\\log|Y(s)|$ (Median & IQR)")
-        axes[2, 1].set_xlabel("Log-Time $s$")
-        axes[2, 1].set_ylabel("$\\log|Y(s)|$")
-        axes[2, 1].legend(fontsize="small")
-        axes[2, 1].grid(True, linestyle="--", alpha=0.5)
+    if Y_analytic is not None:
+        abs_Y_ana = np.abs(np.atleast_2d(np.asarray(Y_analytic, dtype=float)))
+        log_abs_Y_ana = np.where(abs_Y_ana > 0.0, np.log(np.maximum(abs_Y_ana, 1e-300)), np.nan)
+        q25_a = np.nanpercentile(log_abs_Y_ana, 25, axis=0)
+        q50_a = np.nanpercentile(log_abs_Y_ana, 50, axis=0)
+        q75_a = np.nanpercentile(log_abs_Y_ana, 75, axis=0)
+
+        axes[2, 1].plot(s_grid_sub, q50_a, "r--", linewidth=2, label="Analytical Median $\\log|Y(s)|$")
+        axes[2, 1].fill_between(
+            s_grid_sub, q25_a, q75_a, color="r", alpha=0.12, label="Analytical IQR (25th–75th)"
+        )
+
+        med_err = float(np.nanmax(np.abs(q50 - q50_a)))
+        iqr_err = float(np.nanmax(np.abs((q75 - q25) - (q75_a - q25_a))))
+        print(f"[Y(s) IQR Check - {process_mode}] max |median_num - median_ana| = {med_err:.4e}")
+        print(f"[Y(s) IQR Check - {process_mode}] max |iqr_num    - iqr_ana|    = {iqr_err:.4e}")
+
+    axes[2, 1].set_title("Stationarity Diagnostic of $\\log|Y(s)|$ (Median & IQR)")
+    axes[2, 1].set_xlabel("Log-Time $s$")
+    axes[2, 1].set_ylabel("$\\log|Y(s)|$")
+    axes[2, 1].legend(fontsize="small")
+    axes[2, 1].grid(True, linestyle="--", alpha=0.5)
 
     plt.tight_layout()
     plt.show()

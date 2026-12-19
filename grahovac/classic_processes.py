@@ -54,6 +54,12 @@ def char_exp_brownian(theta_grid, t_grid, S0, mu, sigma):
 def grahovac_psi_brownian(theta_grid, sigma):
     return 0.5 * 1j * theta_grid
 
+def analytical_Y_brownian(t_grid, X_paths, S0=0.0):
+    """Inverse Lamperti transform Y(s) = t^{-1/2} (X(t) - S0) for Brownian motion."""
+    t = np.asarray(t_grid, dtype=float)
+    X = np.asarray(X_paths, dtype=float)
+    return (X - S0) / np.sqrt(t)
+
 # =====================================================================
 # 2. Geometric Brownian Motion (GBM) with S0=1
 # =====================================================================
@@ -178,6 +184,12 @@ def char_exp_cauchy(theta_grid, t_grid, S0, gamma):
 
 def grahovac_psi_cauchy(theta_grid, gamma):
     return 1j * theta_grid
+
+def analytical_Y_cauchy(t_grid, X_paths, S0=0.0):
+    """Inverse Lamperti transform Y(s) = t^{-1} (X(t) - S0) for Cauchy motion."""
+    t = np.asarray(t_grid, dtype=float)
+    X = np.asarray(X_paths, dtype=float)
+    return (X - S0) / t
 
 # =====================================================================
 # 7. Gamma Process
@@ -307,16 +319,6 @@ def _gen_stationary_ou_log_grid(s_grid, lam, y0_std=1.0, N=1):
     return Y
 
 
-def grahovac_psi_l_multifractal_bm(theta_grid, mu_L=-0.06125, sigma_L=0.35):
-    """
-    Analytical scaling exponent Psi(theta) = i * mu_L * theta - 0.5 * sigma_L^2 * theta^2
-    for the L-multifractal Brownian analog (non-zero real decay for sigma_L > 0).
-    """
-    theta = np.asarray(theta_grid, dtype=float)
-    # opposite sign of imaginary part to match CEMT on log|X| = log|Y| - L
-    return -1j * mu_L * theta - 0.5 * (sigma_L ** 2) * (theta ** 2)
-
-
 def gen_l_multifractal_bm_dilation(
     t_grid,
     sigma_L=0.35,
@@ -368,6 +370,26 @@ def gen_l_multifractal_bm_dilation(
         return X_out
     return X_out, Y, L
 
+def grahovac_psi_l_multifractal_bm(theta_grid, mu_L=-0.06125, sigma_L=0.35):
+    """
+    Analytical scaling exponent Psi(theta) = i * mu_L * theta - 0.5 * sigma_L^2 * theta^2
+    for the L-multifractal Brownian analog (non-zero real decay for sigma_L > 0).
+    """
+    theta = np.asarray(theta_grid, dtype=float)
+    # opposite sign of imaginary part to match CEMT on log|X| = log|Y| - L
+    return -1j * mu_L * theta - 0.5 * (sigma_L ** 2) * (theta ** 2)
+
+def analytical_Y_l_multifractal_bm(t_grid, y0_std=1.0, N=1, Y_planted=None):
+    """
+    Analytical stationary target Y(s) for the L-multifractal BM dilation benchmark.
+    If Y_planted is provided, returns it directly; otherwise returns moments/reference
+    matching the stationary OU target (mean 0, variance y0_std^2).
+    """
+    if Y_planted is not None:
+        return np.asarray(Y_planted, dtype=float)
+    s_grid = np.log(np.asarray(t_grid, dtype=float))
+    return _gen_stationary_ou_log_grid(s_grid, lam=0.5, y0_std=y0_std, N=N)
+
 # =====================================================================
 # 11: Planted-Pair L-Multifractals (Grahovac Theorem 4.1 / 4.2 Benchmark)
 # =====================================================================
@@ -417,40 +439,6 @@ def _sample_levy_increments(ds, driver, params, N):
     raise ValueError(f"Unsupported Lévy driver: {driver}")
 
 
-def grahovac_psi_planted_pair(theta_grid, driver="variance_gamma", params=None):
-    """
-    Analytical characteristic exponent Psi(theta) = log E[exp(i * theta * L(1))]
-    for the planted Lévy driver.
-    """
-    theta = np.asarray(theta_grid, dtype=float)
-    cfg = params or {}
-    if driver == "variance_gamma":
-        theta1 = float(cfg.get("theta1", -0.1))
-        sigma = float(cfg.get("sigma", 0.25))
-        nu = float(cfg.get("nu", 0.3))
-        arg = 1.0 - 1j * theta * theta1 * nu + 0.5 * (sigma ** 2) * (theta ** 2) * nu
-        psi = -(1.0 / nu) * np.log(arg)
-
-    if driver == "merton_jd":
-        mu = float(cfg.get("mu", -0.05))
-        sigma = float(cfg.get("sigma", 0.2))
-        lam = float(cfg.get("lam", 1.5))
-        jump_mu = float(cfg.get("jump_mu", -0.1))
-        jump_std = float(cfg.get("jump_std", 0.25))
-        jump_cf = np.exp(1j * theta * jump_mu - 0.5 * (jump_std ** 2) * (theta ** 2))
-        psi = 1j * theta * mu - 0.5 * (sigma ** 2) * (theta ** 2) + lam * (jump_cf - 1.0)
-
-    if driver == "gamma":
-        rate = float(cfg.get("rate", 1.0))
-        scale = float(cfg.get("scale", 0.2))
-        psi = -rate * np.log(1.0 - 1j * theta * scale)
-
-    if driver in ["variance_gamma", "merton_jd", "gamma"]:
-        return np.conj(psi)
-    else:
-        raise ValueError(f"Unsupported Lévy driver: {driver}")
-
-
 def gen_planted_pair_l_multifractal(
     t_grid,
     driver="variance_gamma",
@@ -494,7 +482,51 @@ def gen_planted_pair_l_multifractal(
         return np.squeeze(X)
     return np.squeeze(X), Y, L, psi_true
 
- 
+def grahovac_psi_planted_pair(theta_grid, driver="variance_gamma", params=None):
+    """
+    Analytical characteristic exponent Psi(theta) = log E[exp(i * theta * L(1))]
+    for the planted Lévy driver.
+    """
+    theta = np.asarray(theta_grid, dtype=float)
+    cfg = params or {}
+    if driver == "variance_gamma":
+        theta1 = float(cfg.get("theta1", -0.1))
+        sigma = float(cfg.get("sigma", 0.25))
+        nu = float(cfg.get("nu", 0.3))
+        arg = 1.0 - 1j * theta * theta1 * nu + 0.5 * (sigma ** 2) * (theta ** 2) * nu
+        psi = -(1.0 / nu) * np.log(arg)
+
+    if driver == "merton_jd":
+        mu = float(cfg.get("mu", -0.05))
+        sigma = float(cfg.get("sigma", 0.2))
+        lam = float(cfg.get("lam", 1.5))
+        jump_mu = float(cfg.get("jump_mu", -0.1))
+        jump_std = float(cfg.get("jump_std", 0.25))
+        jump_cf = np.exp(1j * theta * jump_mu - 0.5 * (jump_std ** 2) * (theta ** 2))
+        psi = 1j * theta * mu - 0.5 * (sigma ** 2) * (theta ** 2) + lam * (jump_cf - 1.0)
+
+    if driver == "gamma":
+        rate = float(cfg.get("rate", 1.0))
+        scale = float(cfg.get("scale", 0.2))
+        psi = -rate * np.log(1.0 - 1j * theta * scale)
+
+    if driver in ["variance_gamma", "merton_jd", "gamma"]:
+        return np.conj(psi)
+    else:
+        raise ValueError(f"Unsupported Lévy driver: {driver}")
+
+
+def analytical_Y_planted_pair(t_grid, Y_planted=None, y0_std=1.0, N=1):
+    """
+    Analytical stationary target Y(s) for the planted-pair L-multifractal benchmark.
+    Returns Y_planted when available; otherwise draws from the default OU law.
+    """
+    if Y_planted is not None:
+        return np.asarray(Y_planted, dtype=float)
+    s_grid = np.log(np.asarray(t_grid, dtype=float))
+    return _gen_stationary_ou_log_grid(s_grid, lam=0.5, y0_std=y0_std, N=N)
+
+
 # =====================================================================
 # Execution and Visualization Block
 # =====================================================================
