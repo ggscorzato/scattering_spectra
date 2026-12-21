@@ -1,12 +1,14 @@
-# Grahovac inverse-Lamperti toolkit
+# Grahovac generalised inverse-Lamperti toolkit
 
-This folder contains an experimental implementation of the Grahovac
-inverse-Lamperti construction for self-similar and multifractal processes.
+This folder contains an experimental numerical implementation of the generalised
+inverse-Lamperti transformation for multifractal processes as described in:
+D. Grahovac, Multifractal processes: definition, properties and new examples (arXiv:2003.09159v1).
+It reduces to the traditional inverse Lamperti transformation for self-similar processes.
 It estimates a scaling Lévy process $L(s)$ from sample trajectories
 $X(t)$, then constructs
 
 $$
-\log |Y(s)| = L(s) + \log |X(e^s)|,\qquad s=\log(t).
+Y(s) = e^L(s) X(e^s),\qquad s=\log(t).
 $$
 
 The resulting process $Y(s)$ is intended to be stationary in log-time.
@@ -48,9 +50,9 @@ The pipeline has five stages:
 | `regime_guard.py` | Detects near-deterministic exponents and avoids artificial Fourier-inversion spread |
 | `levy_copula_qmc.py` | Gaussian, Student-t, independence, MC, and Sobol copula coupling |
 | `classic_processes.py` | Synthetic process generators and analytical exponents |
-| `test_battery.py` | Numerical tests for inversion, sampling, exponent extraction, and drift sign |
-| `test_on_self_similar.py` | End-to-end Brownian/Cauchy/multifractal benchmark |
-| `test_psi_tru_vs_psi_hat.py` | Compares estimated and analytical scaling exponents |
+| `test_battery.py` | Numerical tests for inversion, sampling, exponent extraction, and drift sign (OLD)|
+| `test_on_self_similar.py` | End-to-end Brownian/Cauchy/multifractal benchmark (OLD)|
+| `test_psi_tru_vs_psi_hat.py` | Compares estimated and analytical scaling exponents (OLD)|
 
 ## Requirements
 
@@ -81,12 +83,13 @@ The modules use local imports and are easiest to run from this folder:
 
 ```bash
 cd grahovac
-python test_on_self_similar.py
+python compute_Y_from_X.py
 ```
 
 The script can generate Brownian, Cauchy, alpha-stable, Brownian
-multifractal, or planted-pair examples. Set `process_mode` near the top of
-[`test_on_self_similar.py`](test_on_self_similar.py) and run it again.
+multifractal, or planted-pair examples. 
+Set `process_mode` near the top of the main section of
+[`compute_Y_from_X.py`](compute_Y_from_X.py) and run it again.
 
 For a single-series numerical pipeline, the central calls are:
 
@@ -102,6 +105,8 @@ from compute_Y_from_X import (
 from estimate_grids import estimate_fft_grids_timerange
 from cdf_refinements import compute_increment_cdf_guarded
 from cdf_integrations import compute_increment_cdf_fft_gil_pelaez
+
+X = gen_cauchy(t_grid, S0, gamma, N=N_samples)
 
 grid = estimate_fft_grids_timerange(
     X,
@@ -154,7 +159,7 @@ Y, log_abs_Y, sign_Y = compute_L_multifractal_dilation(
 )
 ```
 
-## Coupled series
+## Coupled series (experimental)
 
 Use `levy_copula_qmc.py` when several Lévy processes must be sampled together.
 Each series retains its own CDF and spatial grid while coupled uniforms
@@ -185,20 +190,6 @@ The same list can be passed to
 copula families are Gaussian, Student-t, and independence. MC and Sobol
 sampling modes are available.
 
-## Running tests
-
-Run the standalone test battery from the folder:
-
-```bash
-cd grahovac
-python test_battery.py
-python test_on_self_similar.py
-python test_psi_tru_vs_psi_hat.py
-python compute_multiY_from_multiX.py
-```
-
-The scripts print diagnostics and, where applicable, display Matplotlib
-plots.
 
 ## Domain conventions
 
@@ -211,7 +202,7 @@ plots.
 - Numerical CDFs are sanitized to monotonicity and clipped to `[0, 1]`.
 
 `c=1.0` is the conventional Mellin shift in the CEMT examples, while
-`c_shift=0.0` is used in some multi-series experiments.
+`c_shift=0.0` is used in some CDF integraiton.
 
 ## Numerical diagnostics
 
