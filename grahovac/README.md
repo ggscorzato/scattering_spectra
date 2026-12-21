@@ -2,14 +2,14 @@
 
 This folder contains an experimental implementation of the Grahovac
 inverse-Lamperti construction for self-similar and multifractal processes.
-It estimates a scaling Lévy process \(L(s)\) from sample trajectories
-\(X(t)\), then constructs
+It estimates a scaling Lévy process $L(s)$ from sample trajectories
+$X(t)$, then constructs
 
-\[
+$$
 \log |Y(s)| = L(s) + \log |X(e^s)|,\qquad s=\log(t).
-\]
+$$
 
-The resulting process \(Y(s)\) is intended to be stationary in log-time.
+The resulting process $Y(s)$ is intended to be stationary in log-time.
 The scripts support synthetic tests and a complete numerical pipeline from
 sample trajectories to recovered stationary trajectories.
 
@@ -22,25 +22,25 @@ The pipeline has five stages:
    log-time grid `s_grid` from the sample distribution.
 
 2. **Compute the Complex Empirical Mellin Transform (CEMT)**  
-   Average \( |X(t)|^{c-1}e^{i\theta\log|X(t)|} \) over paths.
+   Average $|X(t)|^{c-1}e^{i\theta\log|X(t)|}$ over paths.
 
 3. **Extract the scaling exponent**  
    Estimate the real and imaginary scaling exponents
-   \(\psi(c+i\theta)\) from regressions in log-time.
+   $\psi(c+i\theta)$ from regressions in log-time.
 
 4. **Invert to increment CDFs**  
-   Convert \(\psi\) into step-dependent CDFs for increments
-   \(\Delta L_k=L(s_{k+1})-L(s_k)\).
+   Convert $\psi$ into step-dependent CDFs for increments
+   $\Delta L_k=L(s_{k+1})-L(s_k)$.
 
 5. **Simulate and transform**  
    Sample Lévy trajectories by inverse-CDF sampling, then apply the
-   inverse-Lamperti construction to recover \(Y(s)\).
+   inverse-Lamperti construction to recover $Y(s)$.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `compute_Y_from_X.py` | Main CEMT, exponent extraction, Lévy sampling, and single-series \(Y(s)\) pipeline |
+| `compute_Y_from_X.py` | Main CEMT, exponent extraction, Lévy sampling, and single-series $Y(s)$ pipeline |
 | `compute_multiY_from_multiX.py` | Coupled multi-series inverse-Lamperti pipeline |
 | `estimate_grids.py` | Spatial/frequency grid estimation and SNR-based frequency cutoffs |
 | `cdf_integrations.py` | FFT, Gil-Pelaez, Gauss-Legendre phase extraction, and Tikhonov CDF inversion |
