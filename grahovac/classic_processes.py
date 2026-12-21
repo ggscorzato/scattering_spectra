@@ -527,6 +527,53 @@ def analytical_Y_planted_pair(t_grid, Y_planted=None, y0_std=1.0, N=1):
     return _gen_stationary_ou_log_grid(s_grid, lam=0.5, y0_std=y0_std, N=N)
 
 
+# ====================================================================
+# correlated brownian motion
+# ====================================================================
+
+def gen_correlated_brownian(t_grid, S0, mu, sigma, rho=0.0, N=1, rng=None):
+    """
+    Generates a pair (X1, X2) of correlated Brownian motions on t_grid with
+    marginal laws matching gen_brownian(t_grid, S0, mu, sigma, N=N) and
+    increment/innovation correlation rho in [-1, 1].
+    """
+    if not (-1.0 <= rho <= 1.0):
+        raise ValueError(f"rho must be in [-1, 1], got {rho}.")
+
+    t_grid = np.asarray(t_grid, dtype=float).squeeze()
+    t0 = t_grid[0]
+    dt = np.diff(t_grid)
+    num_steps = len(t_grid)
+
+    generator = np.random if rng is None else rng
+
+    if abs(rho) == 0.0 and rng is None:
+        X1 = np.atleast_2d(gen_brownian(t_grid, S0, mu, sigma, N=N))
+        X2 = np.atleast_2d(gen_brownian(t_grid, S0, mu, sigma, N=N))
+        return np.squeeze(X1), np.squeeze(X2)
+
+    Z0_1 = generator.normal(size=N)
+    Z0_2 = generator.normal(size=N)
+    W0_1 = rho * Z0_1 + np.sqrt(max(0.0, 1.0 - rho**2)) * Z0_2
+
+    X1 = np.zeros((N, num_steps), dtype=float)
+    X2 = np.zeros((N, num_steps), dtype=float)
+    X1[:, 0] = S0 + mu * t0 + sigma * np.sqrt(t0) * Z0_1
+    X2[:, 0] = S0 + mu * t0 + sigma * np.sqrt(t0) * W0_1
+
+    if num_steps > 1:
+        Z1 = generator.normal(size=(N, num_steps - 1))
+        Z2 = generator.normal(size=(N, num_steps - 1))
+        W1 = rho * Z1 + np.sqrt(max(0.0, 1.0 - rho**2)) * Z2
+
+        inc1 = mu * dt + sigma * np.sqrt(dt) * Z1
+        inc2 = mu * dt + sigma * np.sqrt(dt) * W1
+        X1[:, 1:] = X1[:, [0]] + np.cumsum(inc1, axis=1)
+        X2[:, 1:] = X2[:, [0]] + np.cumsum(inc2, axis=1)
+
+    return np.squeeze(X1), np.squeeze(X2)
+
+
 # =====================================================================
 # Execution and Visualization Block
 # =====================================================================

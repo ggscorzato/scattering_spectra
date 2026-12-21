@@ -288,7 +288,7 @@ if __name__ == "__main__":
 
     # Choose one of:
     #   "brownian" | "cauchy" | "alpha_stable" | "l_multifractal_bm" | "planted_pair"
-    process_mode = "cauchy"
+    process_mode = "planted_pair"
 
     # -----------------------------------------------------------------
     # Step 0: Synthetic Data Generation (refer to classic_processes.py)
