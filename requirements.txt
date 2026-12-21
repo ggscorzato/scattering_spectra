@@ -2,10 +2,12 @@ ipykernel
 jupyter
 matplotlib
 numpy
+packaging
 pandas
 pyarrow
 scikit-learn
 scipy
+sympy
 termcolor
 torch
 tqdm
